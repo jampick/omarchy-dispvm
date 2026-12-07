@@ -17,9 +17,7 @@
     "OverridePostUpdatePage": "",
     "Preferences": {
       "media.peerconnection.ice.proxy_only": { "Value": true, "Status": "locked" },
-      "dom.security.https_first": { "Value": true, "Status": "locked" },
-      "layout.css.prefers-color-scheme.content-override": { "Value": COLOR_SCHEME_FF, "Status": "default" },
-      "browser.theme.toolbar-theme": { "Value": COLOR_SCHEME_FF, "Status": "default" }
+      "dom.security.https_first": { "Value": true, "Status": "locked" }
     }
   }
 }

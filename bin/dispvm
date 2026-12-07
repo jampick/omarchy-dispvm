@@ -112,6 +112,9 @@ nets_up() {
     [ -n "$(jail_prefix)" ] || die "$JAIL is not a /24 network; remove it with: podman network rm $JAIL"
 }
 
+# Called with the network lock held on fd 9. The container's conmon outlives
+# this script, so every podman run here closes fd 9 or it would hold the lock
+# for as long as the exit runs.
 exit_up() { # open|vpn
     local mode=$1 name="dispvm-exit-$1"
     nets_up
@@ -124,13 +127,13 @@ exit_up() { # open|vpn
         podman run -d --name "$name" --label "$LABEL" --restart=unless-stopped \
             --network "$OUT" --network "$JAIL:ip=$(exit_ip vpn)" \
             --cap-drop=ALL --read-only --tmpfs /tmp \
-            -v "$VPN_CONF:/opt/wireproxy/wg.conf:ro" "$VPN_IMAGE" >/dev/null
+            -v "$VPN_CONF:/opt/wireproxy/wg.conf:ro" "$VPN_IMAGE" >/dev/null 9>&-
     else
         podman run -d --name "$name" --label "$LABEL" --restart=unless-stopped \
             --network "$OUT" --network "$JAIL:ip=$(exit_ip open)" \
             --cap-drop=ALL --cap-add=SETUID --cap-add=SETGID --read-only \
             --tmpfs /run --tmpfs /var/cache/squid --tmpfs /var/log/squid --tmpfs /tmp \
-            "$PROXY_IMAGE" >/dev/null
+            "$PROXY_IMAGE" >/dev/null 9>&-
     fi
 }
 exit_down() { podman rm -f "dispvm-exit-$1" >/dev/null 2>&1 || true; }
@@ -180,16 +183,11 @@ vpn_refresh() {
 # --- VMs ----------------------------------------------------------------------------
 
 list_vms() {
-    podman ps --filter "label=$LABEL" --filter label=dispvm.role=vm \
-        --format '{{.Names}}	{{.Labels}}	{{.Created}}' 2>/dev/null |
-    while IFS=$'\t' read -r name labels created; do
-        local net=open engine=chromium
-        [[ "$labels" == *"dispvm.net:vpn"* ]] && net=vpn
-        [[ "$labels" == *"dispvm.engine:firefox"* ]] && engine=firefox
-        jq -cn --arg id "${name#dispvm-vm-}" --arg net "$net" --arg engine "$engine" \
-            --arg started "$(podman inspect "$name" --format '{{.State.StartedAt.Unix}}' 2>/dev/null || echo 0)" \
-            '{id: $id, net: $net, engine: $engine, started: ($started | tonumber? // 0)}'
-    done
+    podman ps --filter "label=$LABEL" --filter label=dispvm.role=vm --format json 2>/dev/null |
+        jq -c '.[]? | {id: (.Names[0] | ltrimstr("dispvm-vm-")),
+                       net: (if .Labels["dispvm.net"] == "vpn" then "vpn" else "open" end),
+                       engine: (if .Labels["dispvm.engine"] == "firefox" then "firefox" else "chromium" end),
+                       started: (.StartedAt // 0)}'
 }
 
 stop_vm() {
@@ -248,7 +246,8 @@ launch() {
     fi
     echo "--- $(date -Iseconds) launch engine=$engine net=$net"
 
-    local id; id="$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    # Globals, not locals: the EXIT trap that cleans up runs after launch returns.
+    id="$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     local prefix="[DISP${TITLE_TAG:+ $TITLE_TAG}] "
     [ "$net" = vpn ] && prefix="[DISP${TITLE_TAG:+ $TITLE_TAG} VPN] "
 
@@ -259,7 +258,7 @@ launch() {
         exit_up "$net"
     ) 9>"$RUN_DIR/net.lock"
     local prefix3; prefix3="$(jail_prefix)"
-    local dir="$RUN_DIR/$id"; mkdir -p "$dir"; chmod 700 "$dir"
+    dir="$RUN_DIR/$id"; mkdir -p "$dir"; chmod 700 "$dir"; wp=""
 
     cleanup() {
         podman rm -f -t 2 "dispvm-vm-$id" "dispvm-bridge-$id" >/dev/null 2>&1 || true

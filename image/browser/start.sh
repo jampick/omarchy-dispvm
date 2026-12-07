@@ -24,8 +24,10 @@ if [ -n "$THEME_COLOR" ]; then
     printf '{"BrowserThemeColor": "%s", "BrowserColorScheme": "%s"}\n' "$THEME_COLOR" "$COLOR_SCHEME" \
         > /etc/chromium/policies/managed/theme.json
 fi
-ff_scheme=0; [ "$COLOR_SCHEME" = light ] && ff_scheme=1
-sed -i "s|PROXY_HOSTPORT|${PROXY_HOSTPORT}|; s|COLOR_SCHEME_FF|${ff_scheme}|g" /usr/lib/firefox/distribution/policies.json
+sed -i "s|PROXY_HOSTPORT|${PROXY_HOSTPORT}|" /usr/lib/firefox/distribution/policies.json
+# Firefox has no policy for a theme colour, so it gets light or dark only,
+# through the GTK theme it reads its own colour scheme from.
+gtk=Adwaita; [ "$COLOR_SCHEME" = dark ] && gtk=Adwaita:dark
 
 setpriv --reuid web --regid web --init-groups socat UNIX-LISTEN:"$rt/wp.sock",fork TCP:"${DISPLAY_BRIDGE}" &
 for _ in $(seq 50); do [ -S "$rt/wp.sock" ] && break; sleep 0.1; done
@@ -37,7 +39,7 @@ case "$ENGINE" in
     dark=(); [ "$COLOR_SCHEME" = dark ] && dark=(--force-dark-mode)
     browser=(chromium --ozone-platform=wayland --user-data-dir=/home/web/chromium
              --proxy-server="http://${PROXY_HOSTPORT}" --no-first-run --no-default-browser-check
-             --password-store=basic --disable-gpu "${dark[@]}" "$@") ;;
+             --password-store=basic --force-webrtc-ip-handling-policy=disable_non_proxied_udp --disable-gpu "${dark[@]}" "$@") ;;
 esac
-exec setpriv --reuid web --regid web --init-groups env HOME=/home/web XDG_RUNTIME_DIR="$rt" \
+exec setpriv --reuid web --regid web --init-groups env HOME=/home/web XDG_RUNTIME_DIR="$rt" GTK_THEME="$gtk" \
     waypipe --no-gpu -s "$rt/wp.sock" server -- "${browser[@]}"
