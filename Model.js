@@ -74,6 +74,7 @@ function parseStatus(text) {
       id: v.id,
       net: v.net === "vpn" ? "vpn" : "open",
       engine: v.engine === "firefox" ? "firefox" : "chromium",
+      num: /^[0-9]{4}$/.test(String(v.num || "")) ? String(v.num) : "",
       started: _int(v.started, 0, 4102444800, 0)
     })
   }

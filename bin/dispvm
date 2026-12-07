@@ -18,7 +18,7 @@
 # a VPN provider in providers/. With --vpn and no tunnel, the VM gets no
 # network at all. The window comes back through waypipe on a restricted
 # Wayland connection (no screen capture, no clipboard manager, no virtual
-# keyboard) with a "[DISP] " or "[DISP VPN] " title prefix added on the host,
+# keyboard) with a "[DISP 1234] " or "[DISP VPN 1234] " title prefix added on the host,
 # where the page cannot remove it.
 #
 # Started from a key binding (no terminal), output goes to
@@ -187,6 +187,7 @@ list_vms() {
         jq -c '.[]? | {id: (.Names[0] | ltrimstr("dispvm-vm-")),
                        net: (if .Labels["dispvm.net"] == "vpn" then "vpn" else "open" end),
                        engine: (if .Labels["dispvm.engine"] == "firefox" then "firefox" else "chromium" end),
+                       num: (.Labels["dispvm.num"] // ""),
                        started: (.StartedAt // 0)}'
 }
 
@@ -248,8 +249,16 @@ launch() {
 
     # Globals, not locals: the EXIT trap that cleans up runs after launch returns.
     id="$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-    local prefix="[DISP${TITLE_TAG:+ $TITLE_TAG}] "
-    [ "$net" = vpn ] && prefix="[DISP${TITLE_TAG:+ $TITLE_TAG} VPN] "
+    # A 4-digit number in the title tells two windows apart. Skip numbers a
+    # running VM already has.
+    local num taken
+    taken=" $(list_vms | jq -r '.num // empty' | tr '\n' ' ') "
+    for _ in $(seq 50); do
+        num=$(( (RANDOM % 9000) + 1000 ))
+        case "$taken" in *" $num "*) ;; *) break ;; esac
+    done
+    local prefix="[DISP${TITLE_TAG:+ $TITLE_TAG} $num] "
+    [ "$net" = vpn ] && prefix="[DISP${TITLE_TAG:+ $TITLE_TAG} VPN $num] "
 
     mkdir -p "$RUN_DIR"; chmod 700 "$RUN_DIR"
     (
@@ -295,7 +304,7 @@ launch() {
     local args=(); [ -n "$url" ] && args=("$url")
     ping_shell
     podman run --rm --runtime=krun --name "dispvm-vm-$id" --hostname "disp-$id" \
-        --label "$LABEL" --label dispvm.role=vm --label "dispvm.net=$net" --label "dispvm.engine=$engine" \
+        --label "$LABEL" --label dispvm.role=vm --label "dispvm.net=$net" --label "dispvm.engine=$engine" --label "dispvm.num=$num" \
         --annotation "krun.ram_mib=$(setting ramMib)" --annotation "krun.cpus=$(setting cpus)" \
         --network "$JAIL:ip=$vmip" --env-host=false --shm-size 1g \
         -e ENGINE="$engine" -e DISPLAY_BRIDGE="$bridge:7000" -e PROXY_HOSTPORT="$(exit_ip "$net"):3128" \

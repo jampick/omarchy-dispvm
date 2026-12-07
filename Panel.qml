@@ -222,7 +222,7 @@ Panel {
       break
     case "vm":
       v.glyph = row.vm.engine === "firefox" ? "\u{F0239}" : "\u{F02AF}"
-      v.label = strings.t("engine." + row.vm.engine) + " · " + strings.t("net." + row.vm.net)
+      v.label = (row.vm.num ? row.vm.num + " · " : "") + strings.t("engine." + row.vm.engine) + " · " + strings.t("net." + row.vm.net)
       var m = Model.minutesSince(row.vm.started, root.now)
       v.value = m < 1 ? strings.t("vm.justNow") : strings.tn("vm.age", m).arg(Commons.I18n.formatNumber(m))
       v.action = "\u{F0156}"
