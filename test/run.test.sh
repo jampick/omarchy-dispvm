@@ -8,6 +8,9 @@ fail=0
 eq() { if [ "$2" = "$3" ]; then echo "ok   $1 = $2"; else echo "FAIL $1"; echo "  got  $2"; echo "  want $3"; fail=$((fail + 1)); fi; }
 
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+# Never the real desktop: without these, a test of the file picker could open
+# one on the screen of whoever runs the tests.
+unset WAYLAND_DISPLAY DISPLAY
 export XDG_CONFIG_HOME="$tmp/config" HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/run"
 mkdir -p "$HOME/.local/state/omarchy/current/theme" "$XDG_RUNTIME_DIR"
 theme="$HOME/.local/state/omarchy/current/theme"
@@ -155,6 +158,82 @@ out="$(DISPVM_EXIT_DIR="$tmp/ex" "$ovpn" select files a)"
 eq 'select with auth' "$(echo "$out" | jq -r .ok)" true
 eq 'the password is never printed' "$(echo "$out" | grep -c secret-pass)" 0
 eq 'auth.txt copied mode 600' "$(stat -c %a "$tmp/ex/auth.txt")" 600
+
+# --- bring your own VPN: dispvm vpn add ---
+# A config dir of its own, so what the provider tests above added is not in
+# the way. Made-up keys, and endpoints in 192.0.2.0/24, which goes nowhere.
+byo="$tmp/byo"; mkdir -p "$byo/dispvm/providers" "$tmp/add/mullvad" "$tmp/add/both/inner"
+cp -r "$XDG_CONFIG_HOME/dispvm/providers/proton" "$byo/dispvm/providers/"
+add() { XDG_CONFIG_HOME="$byo" "$dispvm" vpn add "$@"; }
+st() { XDG_CONFIG_HOME="$byo" "$dispvm" status | jq -c "$1"; }
+wgconf() { printf '[Interface]\nPrivateKey = %s\nAddress = 10.64.1.2/32\n[Peer]\nPublicKey = %s\nEndpoint = 192.0.2.%s:51820\nAllowedIPs = 0.0.0.0/0\n' "$K" "$P" "$1"; }
+wgconf 1 > "$tmp/add/home.txt"                 # WireGuard, whatever the name says
+printf 'client\nremote 192.0.2.9 1194\n<ca>\nx\n</ca>\n' > "$tmp/add/office.conf"   # OpenVPN, named .conf
+wgconf 2 > "$tmp/add/mullvad/se-sto.conf"; wgconf 3 > "$tmp/add/mullvad/se-got.conf"; echo 'see the website' > "$tmp/add/mullvad/README.txt"
+wgconf 4 > "$tmp/add/both/inner/de.conf"; printf 'client\nremote 192.0.2.8 1194\nauth-user-pass\n<ca>\nx\n</ca>\n' > "$tmp/add/both/inner/nl.ovpn"
+(cd "$tmp/add/both" && bsdtar -a -cf "$tmp/add/both.zip" inner)
+echo "$K" > "$tmp/add/key.txt"
+echo 'hello' > "$tmp/add/notes.conf"
+
+out="$(add --json "$tmp/add/home.txt")"
+eq 'a WireGuard file is found by its content' "$(echo "$out" | jq -c '{provider, added, location}')" '{"provider":"wireguard","added":{"wireguard":1,"openvpn":0},"location":"home"}'
+eq 'and switches provider, location and VPN' "$(st '{p: .provider, set: .settings.provider, vpn: .settings.vpn, mode: .location.mode, item: .location.item}')" '{"p":"wireguard","set":"wireguard","vpn":true,"mode":"item","item":"home"}'
+eq 'copied mode 600' "$(stat -c %a "$byo/dispvm/wireguard/home.conf")" 600
+eq 'no key in what it prints' "$(add "$tmp/add/home.txt" | grep -c "$K")" 0
+eq 'no staging left behind' "$(ls -A "$byo/dispvm" | grep -c '^\.add')" 0
+out="$(add --json "$tmp/add/office.conf")"
+eq 'an OpenVPN file named .conf goes to OpenVPN' "$(echo "$out" | jq -c '{provider, added, needsAuth}')" '{"provider":"openvpn","added":{"wireguard":0,"openvpn":1},"needsAuth":false}'
+eq 'and OpenVPN is now the provider' "$(st '[.provider, .location.item] | join("/")')" '"openvpn/office"'
+out="$(add --json "$tmp/add/mullvad")"
+eq 'a folder is a group, and Random in it' "$(echo "$out" | jq -c '{provider, location, mode}')" '{"provider":"wireguard","location":"Random in mullvad","mode":"group"}'
+eq 'only the configs in it' "$(ls "$byo/dispvm/wireguard/mullvad" | tr '\n' ' ')" 'se-got.conf se-sto.conf '
+out="$(add --json "$tmp/add/both.zip")"
+eq 'a zip with both: WireGuard first' "$(echo "$out" | jq -c '{provider, added, location}')" '{"provider":"wireguard","added":{"wireguard":1,"openvpn":1},"location":"de, both"}'
+eq 'and the OpenVPN one is there too' "$(ls "$byo/dispvm/openvpn/both")" nl.ovpn
+eq 'no password asked while WireGuard is in use' "$(echo "$out" | jq .needsAuth)" false
+out="$(add --json "$tmp/add/key.txt")"; rc=$?
+eq 'a lone key is refused' "$rc/$(echo "$out" | jq -r .reason)" 1/key-only
+eq 'saying where to get a config' "$(echo "$out" | jq -r .message | grep -c "VPN's website")" 1
+eq 'and not printing it' "$(echo "$out" | grep -c "$K")" 0
+out="$(add --json "$tmp/add/notes.conf")"; rc=$?
+eq 'junk is refused with what was expected' "$rc/$(echo "$out" | jq -r .reason)/$(echo "$out" | jq -r .message | grep -c 'Expected a WireGuard config')" 1/not-vpn/1
+eq 'refusing changes nothing' "$(st '.provider')" '"wireguard"'
+
+# OpenVPN passwords: asked only when a config wants one and none is saved.
+mkdir -p "$tmp/add/corp"; printf 'client\nremote 192.0.2.7 1194\nauth-user-pass\n<ca>\nx\n</ca>\n' > "$tmp/add/corp/ams.ovpn"
+eq 'auth-user-pass and no auth.txt: ask' "$(add --json "$tmp/add/corp" | jq -c '{provider, needsAuth, authGroup}')" '{"provider":"openvpn","needsAuth":true,"authGroup":"corp"}'
+printf 'someone\nsecret-pass\n' > "$byo/dispvm/openvpn/corp/auth.txt"
+eq 'with an auth.txt: do not ask' "$(add --json "$tmp/add/corp" | jq .needsAuth)" false
+eq 'no auth-user-pass: do not ask' "$(add --json "$tmp/add/office.conf" | jq .needsAuth)" false
+out="$(script -qec "env XDG_CONFIG_HOME='$byo' bash '$dispvm' vpn add '$tmp/add/both.zip'" /dev/null < /dev/null | tr -d '\r')"
+eq 'a terminal is not asked for a password WireGuard does not need' "$(echo "$out" | grep -c 'username')" 0
+rm -f "$byo/dispvm/openvpn/corp/auth.txt"
+out="$( { sleep 1; printf 'someone\n'; sleep 0.5; printf 'secret-pass\n'; sleep 1; } | script -qec "env XDG_CONFIG_HOME='$byo' bash '$dispvm' vpn add '$tmp/add/corp'" /dev/null | tr -d '\r')"
+eq 'in a terminal it asks once' "$(echo "$out" | grep -c 'OpenVPN password')" 1
+eq 'the password is not echoed' "$(echo "$out" | grep -c secret-pass)" 0
+eq 'and saves it mode 600' "$(stat -c %a "$byo/dispvm/openvpn/corp/auth.txt")" 600
+
+# The file picker (a fake one) and the terminal prompt.
+picker="$tmp/bin/omarchy-file-select"
+printf '#!/bin/sh\nprintf "%%s\\n" "%s" "%s"\n' "$tmp/add/mullvad/se-sto.conf" "$tmp/add/mullvad/se-got.conf" > "$picker"; chmod +x "$picker"
+eq 'files picked together stand for their folder' "$(WAYLAND_DISPLAY=fake add --json | jq -c '{provider, location}')" '{"provider":"wireguard","location":"Random in mullvad"}'
+printf '#!/bin/sh\nexit 1\n' > "$picker"
+eq 'closing the picker changes nothing' "$(WAYLAND_DISPLAY=fake add --json | jq -r .reason)" cancelled
+printf '#!/bin/sh\nexit 2\n' > "$picker"
+eq 'a picker that fails sends the panel to a terminal' "$(WAYLAND_DISPLAY=fake add --json </dev/null | jq -r .reason)" needs-terminal
+rm -f "$picker"
+eq 'no display and no terminal: the same' "$(add --json </dev/null | jq -r .reason)" needs-terminal
+P2=$(head -c32 /dev/urandom | base64)
+paste="$(printf '# Name = Paste test\n[Interface]\nPrivateKey = %s\nAddress = 10.0.0.9/32\n[Peer]\nPublicKey = %s\nEndpoint = 192.0.2.5:51820\nAllowedIPs = 0.0.0.0/0' "$K" "$P2")"
+out="$( { sleep 1; printf '%s\n\004' "$paste"; sleep 1; } | script -qec "env XDG_CONFIG_HOME='$byo' bash '$dispvm' vpn add" /dev/null | tr -d '\r')"
+eq 'a pasted WireGuard config is added without a name question' "$(st '[.provider, .location.item, .location.itemName] | join("/")')" '"wireguard/Paste-test/Paste test"'
+eq 'and never shown' "$(echo "$out" | grep -c "$K")" 0
+eq 'saved mode 600' "$(stat -c %a "$byo/dispvm/wireguard/Paste-test.conf")" 600
+out="$( { sleep 1; printf '%s\n\004' "$K"; sleep 1; } | script -qec "env XDG_CONFIG_HOME='$byo' bash '$dispvm' vpn add" /dev/null | tr -d '\r')"
+eq 'a pasted key alone is explained' "$(echo "$out" | grep -c 'private key on its own')" 1
+eq 'and not shown either' "$(echo "$out" | grep -c "$K")" 0
+cp "$tmp/add/home.txt" "$tmp/add/work.conf"
+eq 'dispvm vpn import adds through the current provider' "$(XDG_CONFIG_HOME="$byo" "$dispvm" vpn import "$tmp/add/work.conf")" 'added files/work'
 
 # --- setup: installs only what is missing, through sudo, in a terminal ---
 # A PATH with just what dispvm needs, plus fakes: podman (logs builds),

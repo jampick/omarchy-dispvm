@@ -133,6 +133,23 @@ eq('setup images', M.setupNeeds({ podman: true, krun: true, waypipe: true, secct
 eq('minutes', M.minutesSince(1000, 1000 * 1000 + 185000), 3)
 eq('minutes never negative', M.minutesSince(2000, 1000 * 1000), 0)
 
+// --- bring your own VPN ---
+eq('file providers are fed by vpn add', st.providers.map(p => p.byo), [false, true, true])
+eq('so their own import rows give way to it', st.providers.map(p => M.showsImport(p)), [false, false, false])
+eq('a user provider keeps its import row', M.showsImport(M.parseProvider({ id: 'mine', name: 'Mine', import: { label: 'Add keys' } })), true)
+eq('byo must be literally true', M.parseProvider({ id: 'x', name: 'X', byo: 'yes' }).byo, false)
+eq('add result', M.parseAddResult('{"ok":true,"provider":"wireguard","location":"Random in mullvad","mode":"group","added":{"wireguard":12,"openvpn":3},"needsAuth":false,"authGroup":"","notes":[]}'),
+  { ok: true, reason: '', message: '', provider: 'wireguard', location: 'Random in mullvad', wireguard: 12, openvpn: 3, needsAuth: false, authGroup: '' })
+eq('add asks for a password only when told', M.parseAddResult('{"ok":true,"provider":"openvpn","needsAuth":true,"authGroup":"corp"}').needsAuth, true)
+eq('needsAuth must be literally true', M.parseAddResult('{"ok":true,"needsAuth":"yes"}').needsAuth, false)
+eq('a bad auth folder is dropped', M.parseAddResult('{"ok":true,"needsAuth":true,"authGroup":"../x"}').authGroup, '')
+eq('a dotted auth folder is dropped', M.parseAddResult('{"ok":true,"needsAuth":true,"authGroup":".hidden"}').authGroup, '')
+eq('a lone key keeps its reason', M.parseAddResult('{"ok":false,"reason":"key-only","message":"only a key"}'), { ok: false, reason: 'key-only', message: 'only a key' })
+eq('junk add output', M.parseAddResult('PrivateKey = x').reason, 'error')
+eq('a bad reason becomes error', M.parseAddResult('{"ok":false,"reason":"$(x)"}').reason, 'error')
+eq('add reasons are translated', ['not-vpn', 'key-only', 'nothing-added'].map(M.isKnownReason), [true, true, true])
+eq('cancel and needs-terminal are handled, not shown', ['cancelled', 'needs-terminal'].map(M.isKnownReason), [false, false])
+
 console.log()
 if (fail === 0) console.log('ALL PASS')
 else { console.log(`${fail} FAILED`); process.exit(1) }

@@ -170,6 +170,9 @@ function parseProvider(p) {
     fastest: p.fastest === true,
     tunnel: p.tunnel === "per-window" ? "per-window" : "per-location",
     importLabel: imp,
+    // `dispvm vpn add` feeds this provider, so the panel's one "Add your own
+    // VPN" row stands in for its own import row.
+    byo: p.byo === true,
     options: options
   }
 }
@@ -233,6 +236,30 @@ function parseResult(text) {
   return { ok: true, reason: "", message: "", label: _str(raw.label, MAX_NAME * 2) }
 }
 
+// Whether the panel shows a provider's own "Add ..." row. The file providers
+// are covered by "Add your own VPN"; one of the user's own keeps its row.
+function showsImport(provider) {
+  return !!provider && provider.importLabel !== "" && !provider.byo
+}
+
+// `dispvm vpn add --json`: what was added and where the VPN now goes, or why
+// not. needs-terminal and needsAuth send the panel to a terminal.
+function parseAddResult(text) {
+  var raw = _json(text)
+  if (!raw || typeof raw !== "object") return { ok: false, reason: "error", message: "" }
+  if (raw.ok !== true) return { ok: false, reason: /^[a-z0-9-]{1,32}$/.test(String(raw.reason || "")) ? raw.reason : "error", message: _str(raw.message, 400) }
+  var added = raw.added && typeof raw.added === "object" ? raw.added : {}
+  return {
+    ok: true, reason: "", message: "",
+    provider: /^[a-z0-9-]{1,32}$/.test(String(raw.provider || "")) ? raw.provider : "",
+    location: _str(raw.location, MAX_NAME * 2),
+    wireguard: _int(added.wireguard, 0, 100000, 0),
+    openvpn: _int(added.openvpn, 0, 100000, 0),
+    needsAuth: raw.needsAuth === true,
+    authGroup: /^[A-Za-z0-9_.@+-]{1,64}$/.test(String(raw.authGroup || "")) && String(raw.authGroup).charAt(0) !== "." ? raw.authGroup : ""
+  }
+}
+
 // Case-insensitive match on the country name, its code, or any city in it.
 function filterGroups(groups, query) {
   var q = String(query || "").trim().toLowerCase()
@@ -269,7 +296,8 @@ function setupNeeds(doctor) {
 // i18n key for a provider failure reason.
 // Generic reasons any provider may give have a translated text; anything
 // else is the provider's own, and the panel shows the provider's message.
-var KNOWN_REASONS = ["unreachable", "certificate", "no-server", "bad-server", "no-configs", "no-auth", "not-inline", "no-image", "no-tun"]
+var KNOWN_REASONS = ["unreachable", "certificate", "no-server", "bad-server", "no-configs", "no-auth", "not-inline", "no-image", "no-tun",
+                     "not-vpn", "key-only", "nothing-added"]
 function reasonKey(reason) {
   return KNOWN_REASONS.indexOf(reason) !== -1 ? "reason." + reason : "reason.error"
 }
@@ -279,5 +307,6 @@ if (typeof module !== "undefined") {
   module.exports = { parseLocation: parseLocation, isChosen: isChosen, parseStatus: parseStatus, parseLocations: parseLocations, parseResult: parseResult,
     filterGroups: filterGroups, minutesSince: minutesSince, setupNeeds: setupNeeds, reasonKey: reasonKey,
     emptyStatus: emptyStatus, parseProvider: parseProvider, optionValue: optionValue, optionLabel: optionLabel,
-    nextChoice: nextChoice, findProvider: findProvider, isKnownReason: isKnownReason }
+    nextChoice: nextChoice, findProvider: findProvider, isKnownReason: isKnownReason,
+    showsImport: showsImport, parseAddResult: parseAddResult }
 }

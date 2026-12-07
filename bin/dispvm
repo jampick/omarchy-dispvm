@@ -11,6 +11,10 @@
 #   dispvm build        build the images
 #   dispvm settings     print the settings as JSON
 #   dispvm set KEY VAL  engine chromium|firefox|tor, vpn true|false, provider NAME|auto
+#   dispvm vpn add [PATH...]
+#                       add the .conf, .ovpn, .zip or folder your VPN gave you,
+#                       WireGuard or OpenVPN, and switch to it; with no PATH,
+#                       the file picker (or a prompt without a display)
 #   dispvm vpn providers|status|locations|pick|option KEY VALUE|import [ARGS]
 #   dispvm vpn select --random | GROUP --random | GROUP | GROUP ITEM
 #
@@ -171,7 +175,8 @@ providers_json() {
         [ -n "$st" ] || st='{"ready":false,"reason":"error"}'
         out+=("$(jq -cn --arg id "$id" --argjson d "$desc" --argjson s "$st" '$d + {id: $id,
             tunnel: (if $d.tunnel == "per-window" then "per-window" else "per-location" end),
-            ready: ($s.ready == true), reason: ($s.reason // ""), message: (($s.message // "") | .[0:200])}')")
+            ready: ($s.ready == true), reason: ($s.reason // ""), message: (($s.message // "") | .[0:200]),
+            byo: ($id == "wireguard" or $id == "openvpn")}')")
     done < <(provider_ids)
     printf '%s\n' "${out[@]}" | jq -cs 'map(select(. != null)) | sort_by(.order // 50, .id)' > "$cache.tmp"
     mv "$cache.tmp" "$cache"; cat "$cache"
@@ -278,6 +283,247 @@ vpn_option() { # key value
     update_settings '.providerOptions[$p][$k] = $v' --arg p "$prov" --arg k "$key" --arg v "$val"
     ping_shell
     jq -cn --arg k "$key" --arg v "$val" '{ok: true, key: $k, value: $v}'
+}
+
+# --- bring your own VPN -------------------------------------------------------------
+#
+# `dispvm vpn add [PATH...]` takes whatever a VPN handed out (a .conf, an .ovpn,
+# a .zip or a folder of them, or a config pasted in the terminal), tells
+# WireGuard from OpenVPN by what is in each file rather than by its name, and
+# gives each file to that provider's own import, which copies it mode 600. Then
+# it turns the VPN on and switches to that provider and location: the file
+# itself, or "Random in <folder>". The one question it may ask is an OpenVPN
+# username and password, once, when the configs want one and none is saved.
+#
+# With no PATH it shows the desktop's file picker (Omarchy's
+# omarchy-file-select, which goes through xdg-desktop-portal), or without one
+# asks in the terminal. With --json (the panel) it never reads the terminal and
+# prints one JSON object; it answers needs-terminal when there is no picker, and
+# needsAuth when the password is still to be asked.
+
+MAX_CONFIG_BYTES=262144
+MAX_ZIP_BYTES=67108864
+KEY_ONLY="That is a WireGuard private key on its own. A tunnel also needs the server's public key and address, and only a whole config file has those. Download a WireGuard config from your VPN's website instead: look under manual setup, Linux or routers. Mullvad, IVPN, AirVPN, Windscribe and Proton VPN all offer one."
+NOT_VPN="Expected a WireGuard config ([Interface] with a PrivateKey, and a [Peer]) or an OpenVPN config (client, remote, <ca>), as a .conf, .ovpn, .zip or a folder of them."
+
+# wireguard, openvpn, key (a WireGuard key with nothing to connect it to), or
+# nothing. Only grep looks inside: the file is never printed.
+config_kind() { # file
+    local f=$1
+    [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %s "$f")" -le "$MAX_CONFIG_BYTES" ] || return 0
+    if grep -Eiq '^[[:space:]]*\[Interface\]' "$f" && grep -Eiq '^[[:space:]]*PrivateKey[[:space:]]*=' "$f" &&
+        grep -Eiq '^[[:space:]]*\[Peer\]' "$f"; then echo wireguard
+    elif grep -Eq '^[[:space:]]*remote[[:space:]]+[^[:space:]]' "$f" &&
+        grep -Eq '^[[:space:]]*(client|tls-client|pull)([[:space:]]|$)|<ca>' "$f"; then echo openvpn
+    elif grep -Eiq '^[[:space:]]*PrivateKey[[:space:]]*=' "$f" ||
+        tr -d ' \t\r\n' < "$f" | grep -Eqx '[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]='; then echo key
+    fi
+}
+safe_name() { printf '%s' "$1" | tr -c 'A-Za-z0-9_.@+-' '-' | sed 's/^[.-]*//; s/-*$//' | cut -c1-64; }
+# A folder or zip becomes a group named after it; "files" is the name the
+# providers keep for single files.
+group_for() { local g; g="$(safe_name "$1")"; case "$g" in ""|files) echo configs ;; *) echo "$g" ;; esac; }
+
+# Copy one file into $stage/<kind>/<group>/<stem>.<ext>, the extension its
+# provider reads, and count what it was.
+add_file() { # file group [stem]
+    local kind ext stem
+    kind="$(config_kind "$1")"
+    case "$kind" in
+        wireguard) ext=conf ;;
+        openvpn) ext=ovpn ;;
+        key) byo_keys=$((byo_keys + 1)); return 0 ;;
+        *) return 0 ;;
+    esac
+    stem="$(safe_name "${3:-$(basename "$1" | sed -E 's/\.[A-Za-z0-9]{1,8}$//')}")"
+    [ -n "$stem" ] || stem=config
+    mkdir -p "$stage/$kind/$2"
+    cp "$1" "$stage/$kind/$2/$stem.$ext"
+    byo_found=$((byo_found + 1))
+}
+
+add_collect() { # path [group for a lone file]
+    local p=$1 g f size before=$byo_found tmp
+    if [ -d "$p" ]; then
+        g="$(group_for "$(basename "$p")")"
+        for f in "$p"/*; do [ -f "$f" ] && [ ! -L "$f" ] && add_file "$f" "$g"; done
+        [ "$byo_found" -gt "$before" ] || byo_notes+=("$(basename "$p"): no WireGuard or OpenVPN config in it")
+    elif [ -f "$p" ] && [ "$(head -c4 "$p" | od -An -tx1 | tr -d ' \n')" = 504b0304 ]; then
+        g="$(group_for "$(basename "$p" | sed -E 's/\.[Zz][Ii][Pp]$//')")"
+        size="$(bsdtar -tvf "$p" 2>/dev/null | awk '{ s += $5 } END { print s + 0 }')"
+        if [ "$size" -gt "$MAX_ZIP_BYTES" ]; then byo_notes+=("$(basename "$p"): unpacks to more than 64 MiB, which no VPN download does"); return 0; fi
+        tmp="$(mktemp -d "$stage/zip.XXXXXX")"
+        # Flattened, so a crafted path in the zip goes nowhere; links are skipped.
+        if ! bsdtar -xf "$p" -C "$tmp" -s ',.*/,,' 2>/dev/null; then byo_notes+=("$(basename "$p"): could not read this zip"); return 0; fi
+        for f in "$tmp"/*; do [ -f "$f" ] && [ ! -L "$f" ] && add_file "$f" "$g"; done
+        [ "$byo_found" -gt "$before" ] || byo_notes+=("$(basename "$p"): no WireGuard or OpenVPN config in it")
+    elif [ -f "$p" ]; then
+        local keys=$byo_keys
+        add_file "$p" "${2:-files}"
+        [ "$byo_found" -gt "$before" ] || [ "$byo_keys" -gt "$keys" ] || byo_notes+=("$(basename "$p") is not a VPN config")
+    else
+        byo_notes+=("not found: $p")
+    fi
+}
+
+# A name for a pasted config: its "# Name =" comment, else the server's host.
+paste_name() { # file kind
+    local n="" dir ext
+    n="$(sed -nE 's/^[#;][[:space:]]*[Nn]ame[[:space:]]*[:=][[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/;T;p;q' "$1")"
+    [ -n "$n" ] || [ "$2" != wireguard ] || n="$(sed -nE 's/^[[:space:]]*[Ee]ndpoint[[:space:]]*=[[:space:]]*([A-Za-z0-9.-]+):[0-9]+.*/\1/;T;p;q' "$1")"
+    [ -n "$n" ] || [ "$2" != openvpn ] || n="$(sed -nE 's/^[[:space:]]*remote[[:space:]]+([A-Za-z0-9.-]+).*/\1/;T;p;q' "$1")"
+    n="$(safe_name "${n:-pasted}")"; [ -n "$n" ] || n=pasted
+    if [ "$2" = openvpn ]; then dir="$CONF_DIR/openvpn" ext=ovpn; else dir="$CONF_DIR/wireguard" ext=conf; fi
+    local base=$n i=2
+    while [ -e "$dir/$n.$ext" ]; do n="$base-$i"; i=$((i + 1)); done
+    echo "$n"
+}
+
+# Without a picker: a path, or a whole config pasted with echo off.
+add_prompt() {
+    echo "Add your own VPN to the Disposable VM."
+    echo "Type the path of the file your VPN gave you (.conf, .ovpn, .zip or a folder) and press Enter,"
+    echo "or paste the whole config (it is not shown) and press Ctrl-D on an empty line."
+    stty -echo 2>/dev/null || true
+    local first
+    IFS= read -r first || { stty echo 2>/dev/null || true; return 1; }
+    first="${first/#\~/$HOME}"
+    if [ -n "$first" ] && [ -e "$first" ]; then
+        stty echo 2>/dev/null || true
+        echo "$first"
+        add_collect "$first"
+        return 0
+    fi
+    { printf '%s\n' "$first"; cat; } > "$stage/paste"
+    stty echo 2>/dev/null || true
+    echo
+    local kind; kind="$(config_kind "$stage/paste")"
+    case "$kind" in
+        wireguard|openvpn) add_file "$stage/paste" files "$(paste_name "$stage/paste" "$kind")" ;;
+        key) byo_keys=$((byo_keys + 1)) ;;
+        *) byo_notes+=("What was pasted is neither a path to a file nor a VPN config") ;;
+    esac
+}
+
+file_picker() {
+    command -v omarchy-file-select 2>/dev/null && return 0
+    local p="${OMARCHY_PATH:-/usr/share/omarchy}/bin/omarchy-file-select"
+    [ -x "$p" ] && echo "$p"
+}
+
+# Give the staged files of one kind to that provider's import, and keep what it
+# says it added ("added GROUP/STEM") and anything it skipped.
+add_import() { # kind
+    local kind=$1 d args=()
+    : > "$stage/$kind.added"
+    [ -d "$stage/$kind" ] || return 0
+    for d in "$stage/$kind"/*/; do
+        d="${d%/}"
+        if [ "$(basename "$d")" = files ]; then args+=("$d"/*); else args+=("$d"); fi
+    done
+    provider "$kind" import "${args[@]}" > "$stage/$kind.out" 2>/dev/null || true
+    sed -nE 's,^added ([^/ ]+)/([^ ,]+).*,\1\t\2,p' "$stage/$kind.out" > "$stage/$kind.added"
+    while IFS= read -r line; do byo_notes+=("$line"); done < <(grep -E '^skipped|^added .*, but' "$stage/$kind.out" || true)
+}
+
+# OpenVPN configs that say auth-user-pass with no auth.txt for them yet. Prints
+# the folder to save one in ("" for openvpn/ itself) if any need it.
+auth_needed() { # added-list
+    local g stem f dir="$CONF_DIR/openvpn" groups=()
+    while IFS=$'\t' read -r g stem; do
+        [ "$g" = files ] && f="$dir/$stem.ovpn" || f="$dir/$g/$stem.ovpn"
+        grep -Eq '^[[:space:]]*auth-user-pass([[:space:]]|$)' "$f" 2>/dev/null || continue
+        [ -f "$dir/auth.txt" ] && continue
+        [ "$g" != files ] && [ -f "$dir/$g/auth.txt" ] && continue
+        groups+=("$g")
+    done < "$1"
+    [ ${#groups[@]} -gt 0 ] || return 1
+    # One question: a single folder gets its own auth.txt, several share one.
+    if [ "$(printf '%s\n' "${groups[@]}" | sort -u | wc -l)" = 1 ] && [ "${groups[0]}" != files ]; then echo "${groups[0]}"; else echo ""; fi
+}
+
+add_fail() { # reason message
+    if $byo_json; then jq -cn --arg r "$1" --arg m "$2" --args '{ok: false, reason: $r, message: $m, notes: $ARGS.positional}' "${byo_notes[@]}"
+    else echo "$2"; [ ${#byo_notes[@]} -eq 0 ] || printf '  %s\n' "${byo_notes[@]}"; fi
+    return 1
+}
+
+vpn_add() { # [--json] [--title TEXT] [PATH...]
+    byo_json=false byo_found=0 byo_keys=0 byo_notes=()
+    local title="Add your own VPN" paths=() group=""
+    while [ $# -gt 0 ]; do case "$1" in
+        --json) byo_json=true; shift ;;
+        --title) title="${2:-$title}"; shift 2 ;;
+        *) paths+=("$1"); shift ;;
+    esac; done
+    umask 077; mkdir -p "$CONF_DIR"
+    stage="$(mktemp -d "$CONF_DIR/.add.XXXXXX")"; trap 'rm -rf "$stage"' EXIT
+
+    if [ ${#paths[@]} -eq 0 ]; then
+        local picker="" picked="" rc=2
+        [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] && picker="$(file_picker)" || picker=""
+        if [ -n "$picker" ]; then
+            picked="$("$picker" --title "$title" --multiple --extensions "conf ovpn zip" 2>/dev/null)" && rc=0 || rc=$?
+        fi
+        case "$rc" in
+            0) mapfile -t paths <<< "$picked" ;;
+            1) if $byo_json; then jq -cn '{ok: false, reason: "cancelled", message: ""}'; else echo "Nothing was picked."; fi; return 0 ;;
+            *) if $byo_json || [ ! -t 0 ]; then
+                   add_fail needs-terminal "There is no file picker here. Run dispvm vpn add in a terminal."; return 1
+               fi
+               add_prompt || { echo "Nothing was added."; return 1; } ;;
+        esac
+        # Several files picked together stand for their folder.
+        if [ ${#paths[@]} -gt 1 ] && [ "$(printf '%s\n' "${paths[@]}" | xargs -d '\n' -n1 dirname | sort -u | wc -l)" = 1 ]; then
+            group="$(group_for "$(basename "$(dirname "${paths[0]}")")")"
+        fi
+    fi
+    local p
+    for p in "${paths[@]}"; do [ -n "$p" ] && add_collect "$p" "$group"; done
+
+    if [ "$byo_found" -eq 0 ]; then
+        [ "$byo_keys" -gt 0 ] && { add_fail key-only "$KEY_ONLY"; return 1; }
+        add_fail not-vpn "Nothing here is a VPN config. $NOT_VPN"; return 1
+    fi
+    add_import wireguard; add_import openvpn
+    local nwg nov prov
+    nwg="$(grep -c . "$stage/wireguard.added" || true)"; nov="$(grep -c . "$stage/openvpn.added" || true)"
+    # WireGuard first when a zip holds both: no password, no tun device.
+    if [ "$nwg" -gt 0 ]; then prov=wireguard; elif [ "$nov" -gt 0 ]; then prov=openvpn
+    else add_fail nothing-added "None of the files could be added."; return 1; fi
+    local list="$stage/$prov.added" n groups sel
+    n="$(grep -c . "$list")"; groups="$(cut -f1 "$list" | sort -u)"
+    set_setting provider "$prov" >/dev/null; set_setting vpn true >/dev/null
+    if [ "$n" = 1 ]; then sel="$(vpn_select "$(cut -f1 "$list")" "$(cut -f2 "$list")")"
+    elif [ "$(wc -l <<< "$groups")" = 1 ]; then sel="$(vpn_select "$groups" --random)"
+    else sel="$(vpn_select --random)"; fi || { add_fail "$(jq -r '.reason // "error"' <<< "$sel" 2>/dev/null || echo error)" "The configs were added, but choosing one failed."; return 1; }
+
+    local auth_group="" needs_auth=false
+    if [ "$prov" = openvpn ] && auth_group="$(auth_needed "$list")"; then needs_auth=true; fi
+    local name; name="$(provider_field "$prov" name)"
+    local where; where="$(jq -r 'if .mode == "item" then .label elif .mode == "group" then "Random in \(.groupName)" else "Random anywhere" end' <<< "$sel")"
+
+    if $byo_json; then
+        jq -cn --arg p "$prov" --arg name "$name" --arg where "$where" --argjson wg "$nwg" --argjson ov "$nov" \
+            --argjson auth "$needs_auth" --arg ag "$auth_group" --argjson sel "$sel" --args \
+            '{ok: true, provider: $p, providerName: $name, location: $where, mode: $sel.mode, added: {wireguard: $wg, openvpn: $ov},
+              needsAuth: $auth, authGroup: $ag, notes: $ARGS.positional}' "${byo_notes[@]}"
+        return 0
+    fi
+    [ "$nwg" -eq 0 ] || echo "Added $nwg WireGuard config$([ "$nwg" = 1 ] || echo s)."
+    [ "$nov" -eq 0 ] || echo "Added $nov OpenVPN config$([ "$nov" = 1 ] || echo s)."
+    [ ${#byo_notes[@]} -eq 0 ] || printf '  %s\n' "${byo_notes[@]}"
+    [ "$prov" = openvpn ] || [ "$nov" -eq 0 ] || echo "To use the OpenVPN ones, switch the VPN provider in the panel."
+    if $needs_auth; then
+        if [ -t 0 ]; then
+            echo "These OpenVPN configs need your VPN username and password (most VPNs give separate ones for OpenVPN)."
+            DISPVM_CONFIG_DIR="$CONF_DIR" "$(provider_path openvpn)" import --auth ${auth_group:+"$auth_group"} || true
+        else
+            echo "These configs need a username and password: run dispvm vpn import --auth${auth_group:+ $auth_group} in a terminal."
+        fi
+    fi
+    echo "VPN on, through $name: $where."
+    echo "Open a window from the Disposable VM panel, or run dispvm launch."
 }
 
 # --- networks and exits -----------------------------------------------------------
@@ -692,12 +938,13 @@ case "${1:-}" in
             pick) prov="$(current_provider)"; IFS=$'\t' read -r g i < <(resolve_location "$prov") || exit 1
                   jq -cn --arg p "$prov" --arg g "$g" --arg i "$i" '{provider: $p, group: $g, item: $i}' ;;
             option) vpn_option "${3:?dispvm vpn option KEY VALUE}" "${4:?dispvm vpn option KEY VALUE}" ;;
+            add) shift 2; vpn_add "$@" ;;
             import)
                 # Interactive, in a terminal: the provider asks for what it needs.
                 shift 2; p="$(provider_path "$(current_provider)")" || die "no VPN provider"
                 DISPVM_CONFIG_DIR="$CONF_DIR" exec "$p" import "$@" ;;
-            *) die "dispvm vpn providers|status|locations|select|pick|option|import" ;;
+            *) die "dispvm vpn add|providers|status|locations|select|pick|option|import" ;;
         esac ;;
-    -h|--help|"") sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//' ;;
+    -h|--help|"") awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0" ;;
     *) die "unknown command $1 (dispvm --help)" ;;
 esac

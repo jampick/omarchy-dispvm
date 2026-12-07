@@ -51,9 +51,9 @@
   "reason.certificate": "The VPN service would not issue a certificate for the VM's key.",
   "reason.no-server": "No server your plan can use there.",
   "reason.bad-server": "That server has no usable WireGuard endpoint.",
-  "reason.no-configs": "No configs yet. Add some, or drop files in ~/.config/dispvm.",
+  "reason.no-configs": "No configs yet. Add your own VPN below.",
   "reason.error": "Something went wrong. See $XDG_RUNTIME_DIR/dispvm.log.",
-  "keys": "n new · v VPN · b browser · p location · x close · esc",
+  "keys": "n new · v VPN · a add VPN · b browser · p location · x close · esc",
   "launch.open": "Open web, no VPN",
   "launch.noLocation": "VPN on, but no location chosen yet",
   "option.vpn.on": "On: only through the tunnel. If the tunnel is down, no network at all.",
@@ -86,5 +86,11 @@
   },
   "setup.run": "Install what is missing and build",
   "setup.kvm": "/dev/kvm is missing. Turn on virtualisation in the firmware settings.",
-  "setup.tor": "Tor Browser is not built yet."
+  "setup.tor": "Tor Browser is not built yet.",
+  "add.own": "Add your own VPN",
+  "add.own.detail": "Pick the .conf, .ovpn or .zip your VPN gave you",
+  "add.own.waiting": "Waiting for the file picker…",
+  "reason.not-vpn": "That is not a VPN config. Pick the WireGuard .conf or OpenVPN .ovpn your VPN gave you, or a .zip or folder of them.",
+  "reason.key-only": "That is only a WireGuard key. A tunnel also needs the server's public key and address: download a WireGuard config from your VPN's website.",
+  "reason.nothing-added": "None of those files could be added."
 }

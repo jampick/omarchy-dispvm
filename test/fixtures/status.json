@@ -124,7 +124,8 @@
       "ready": true,
       "reason": "",
       "message": "",
-      "tunnel": "per-location"
+      "tunnel": "per-location",
+      "byo": true
     },
     {
       "contract": 1,
@@ -140,7 +141,8 @@
       "ready": false,
       "reason": "no-configs",
       "message": "no OpenVPN configs in /home/me/.config/dispvm/openvpn yet",
-      "tunnel": "per-location"
+      "tunnel": "per-location",
+      "byo": true
     }
   ],
   "provider": "wireguard",

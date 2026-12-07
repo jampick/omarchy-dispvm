@@ -142,6 +142,36 @@ Item {
   // The provider in use asks for what it needs (files, a paste, a password).
   function importForProvider() { openTerminal([root.dispvm, "vpn", "import"]) }
 
+  // "Add your own VPN": the desktop's file picker, then bin/dispvm tells
+  // WireGuard from OpenVPN, imports, and switches provider and location. A
+  // terminal opens only when there is no picker, or for an OpenVPN password.
+  // addDone(reopen) lets the panel come back with the launch row ready.
+  readonly property bool adding: addProc.running
+  signal addDone(bool reopen)
+  function addOwnVpn(title) {
+    if (addProc.running) return
+    lastError = ""
+    lastErrorMessage = ""
+    addProc.command = [root.runner, root.dispvm, "vpn", "add", "--json", "--title", String(title)]
+    addProc.running = true
+  }
+  function addFinished(text) {
+    var r = Model.parseAddResult(text)
+    if (r.ok && r.needsAuth) {
+      openTerminal([root.dispvm, "vpn", "import", "--auth"].concat(r.authGroup !== "" ? [r.authGroup] : []))
+      addDone(false)
+    } else if (r.ok || r.reason === "cancelled") {
+      addDone(true)
+    } else if (r.reason === "needs-terminal") {
+      openTerminal([root.dispvm, "vpn", "add"])
+      addDone(false)
+    } else {
+      lastError = r.reason
+      lastErrorMessage = r.message
+      addDone(true)
+    }
+  }
+
   Component.onCompleted: refresh()
 
   onPanelOpenChanged: if (panelOpen) refresh()
@@ -185,6 +215,15 @@ Item {
         var r = Model.parseResult(text)
         if (!r.ok && text.trim() !== "") { root.lastError = r.reason; root.lastErrorMessage = r.message }
       }
+    }
+    onExited: root.refresh()
+  }
+
+  Process {
+    id: addProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.addFinished(text)
     }
     onExited: root.refresh()
   }

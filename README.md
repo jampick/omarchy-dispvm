@@ -110,6 +110,8 @@ only as new as the image: run `dispvm build` when it says it is out of date.
 - VPN per window: off means the open exit, on means a tunnel. The provider
   is picked automatically (the first one that is set up) or by hand in the
   panel. With Tor Browser, on means tor reaches the Tor network through the VPN.
+- Your own VPN in one step: "Add your own VPN", pick the WireGuard or OpenVPN
+  file (or zip) your VPN gave you, and the launch row is ready.
 - Location: "Random anywhere", "Random in <country>" (or in a folder of
   configs), "Fastest in <country>" with Proton, or one city or config file. The
   choice is saved, so random stays random: every launch picks again, skipping
@@ -203,6 +205,40 @@ pins a version; without it, the build takes the current release.
 
 ## VPN providers
 
+### Bring your own VPN
+
+Add your own VPN, pick the file your VPN gave you, launch. "Add your own VPN"
+is in the panel whichever provider is selected (and with the VPN off, and on a
+machine without Proton); `a` does the same from the keyboard. It opens the
+desktop's file picker through Omarchy's own `omarchy-file-select`, which asks
+xdg-desktop-portal. Pick the `.conf` or `.ovpn` your VPN's website gave you,
+the `.zip` they came in, or several files from one folder.
+
+Each file is read to tell WireGuard (`[Interface]` with a `PrivateKey`, and a
+`[Peer]`) from OpenVPN (`client`, `remote`, `<ca>`), so the extension does not
+matter, and handed to that provider's own import, which copies it mode 600.
+Then the VPN is turned on, the provider switched, and the location set: one
+file is the location, a zip or a folder becomes "Random in <its name>". The
+panel comes back with the cursor on the launch row. Anything that is neither
+is refused with a line saying what was expected, and nothing changes.
+
+The one extra question is for OpenVPN configs that say `auth-user-pass` when
+no username and password are saved for them: a terminal asks once, with echo
+off, and saves them mode 600. A zip that holds both kinds gets WireGuard (no
+password, no tun device); the OpenVPN files are kept, and you can switch the
+provider to them in the panel.
+
+From a shell it is `dispvm vpn add [PATH...]`. With no path it shows the same
+picker, or with no display asks in the terminal, where you can type a path or
+paste a whole config (echo is off while you paste, and it is named after its
+`# Name =` line or its server). A WireGuard private key on its own is refused:
+a tunnel also needs the server's public key and address, which only a config
+file has. Your VPN's website has a page that downloads one, usually under
+manual setup, Linux or routers; Mullvad, IVPN, AirVPN, Windscribe and Proton
+VPN all do.
+
+### How providers work
+
 Each provider is a directory with a `provider` program in it that answers a
 few commands with JSON (`describe`, `status`, `locations`, `select`, `refresh`,
 and `import` if it has one). The contract is in
@@ -213,7 +249,8 @@ declare. Nothing in the panel knows about Proton.
 
 The provider setting defaults to `auto`: the first one that is ready, Proton
 (10), then WireGuard files (20), then OpenVPN files (30). Without the Proton
-library, or signed out, Proton says so and steps aside.
+library, or signed out, Proton says so and steps aside. Adding your own VPN
+sets the provider by name, so it stays on what you added until you change it.
 
 ### Proton
 
@@ -267,11 +304,9 @@ One folder per VPN keeps the picker tidy: the folders are the groups, the files
 inside are the locations. The name shown is the file name without `.conf`,
 unless the file has a comment line `# Name = Stockholm 1` (or `# Name:`).
 
-To add them, use "Add WireGuard configs" in the panel or `dispvm vpn import`
-(with WireGuard as the provider), which opens a prompt. Type the path of a
-`.conf`, a folder of them or the `.zip` your VPN gave you; a folder or zip
-becomes a group named after it. Or paste a config: echo is off while you paste
-and it asks for a name after. From a shell you can also pass paths directly:
+To add them, use "Add your own VPN" (above). `dispvm vpn import` still works
+with WireGuard as the provider: it opens the older prompt, which asks for a
+name after a paste. You can also call the provider with paths directly:
 
 ```bash
 ~/.config/omarchy/plugins/jampick.dispvm/providers/wireguard/provider import ~/Downloads/mullvad_wireguard_linux_all.zip
@@ -287,14 +322,15 @@ download a second config (a second key) from your VPN.
 
 Some VPNs only hand out `.ovpn` files. `providers/openvpn` works like the
 WireGuard one, with `.ovpn` files in `~/.config/dispvm/openvpn/` (and folders
-inside it), and "Add OpenVPN configs" in the panel. Certificates and keys must
-be inline in the file (`<ca>...</ca>`), which is how providers ship them.
+inside it), added with "Add your own VPN" like the rest. Certificates and keys
+must be inline in the file (`<ca>...</ca>`), which is how providers ship them.
 
 If the configs say `auth-user-pass`, put your VPN username and password (not
 your account password, most VPNs give you separate ones for OpenVPN) in
 `~/.config/dispvm/openvpn/auth.txt`, or in the folder's own `auth.txt`. The
 import prompt offers to do that; the password is read without echo and the
-file is mode 600. `dispvm vpn import --auth [FOLDER]` does it again later.
+file is mode 600. "Add your own VPN" asks for them when it adds such a config
+and none are saved. `dispvm vpn import --auth [FOLDER]` does it again later.
 
 The OpenVPN exit needs no root. It runs in its own container with a tun device
 and `NET_ADMIN` that only apply to that container's network namespace. Before
@@ -378,9 +414,9 @@ pacman if nothing else uses them.
 
 `j`/`k` or arrows move, Enter or Space acts on the row, `h`/`l` change the
 browser or provider and step in and out of the location picker. `n` starts a
-browser, `v` turns the VPN on or off, `b` switches browser, `p` opens the
-location picker, `/` filters it, `x` closes the VM under the cursor, Esc goes
-back or closes.
+browser, `v` turns the VPN on or off, `a` adds your own VPN, `b` switches
+browser, `p` opens the location picker, `/` filters it, `x` closes the VM under
+the cursor, Esc goes back or closes.
 
 Bar icon: left click opens the panel, right click starts a browser, middle
 click refreshes.
@@ -394,6 +430,7 @@ dispvm setup | build
 dispvm settings | set engine|vpn|provider|ramMib|cpus VALUE
 dispvm vpn providers [--fresh] | status | locations | pick
 dispvm vpn select --random | GROUP --random | GROUP | GROUP ITEM
+dispvm vpn add [PATH...]
 dispvm vpn option KEY VALUE | import [ARGS]
 ```
 
@@ -414,7 +451,7 @@ text, so a server name shaped like markup stays text.
 
 ```bash
 node test/model.test.js     # parsing and bounds, with real Proton output in test/fixtures
-bash test/run.test.sh       # output cap, settings, locations and random picks, setup, providers
+bash test/run.test.sh       # output cap, settings, locations and random picks, setup, providers, vpn add
 ```
 
 `run.test.sh` puts a fake `podman` first on `PATH`, so it can never touch real

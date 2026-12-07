@@ -12,8 +12,9 @@ import "Model.js" as Model
 // and keyboard, the way the first-party panels work. In its main view the
 // rows are: setup (only when something is missing), launch, browser, VPN,
 // provider, location and the provider's own options (only with the VPN on),
-// then the running VMs. The location picker swaps the same list for the
-// provider's groups (countries, or folders of configs), then their items.
+// "Add your own VPN" (always), then the running VMs. The location picker swaps
+// the same list for the provider's groups (countries, or folders of configs),
+// then their items.
 Panel {
   id: root
   moduleName: "jampick.dispvm"
@@ -95,7 +96,7 @@ Panel {
       if (svc.providers.length === 0) r.push({ kind: "note", text: strings.t("provider.none") })
       else if (prov && !prov.ready) {
         r.push({ kind: "note", text: reasonText(prov.reason, prov.message) })
-        if (prov.importLabel !== "") r.push({ kind: "addConfig" })
+        if (Model.showsImport(prov)) r.push({ kind: "addConfig" })
       }
       if (provReady) {
         r.push({ kind: "location" })
@@ -103,6 +104,9 @@ Panel {
         r.push({ kind: "note", text: prov.tunnel === "per-window" ? strings.t("tunnel.per-window").arg(prov.name) : strings.t("tunnel.per-location") })
       }
     }
+    // Whatever provider is selected, and with the VPN off: a file from any VPN
+    // is one step from a ready launch row.
+    r.push({ kind: "addOwn" })
     if (svc.lastError !== "") r.push({ kind: "error", text: reasonText(svc.lastError, svc.lastErrorMessage) })
     if (svc.vms.length > 0) {
       r.push({ kind: "header", text: strings.t("section.running") })
@@ -117,7 +121,7 @@ Panel {
     if (!svc.locationsLoaded) return [{ kind: "note", text: strings.t("picker.loading") }]
     if (svc.locationsReason !== "") {
       r.push({ kind: "error", text: reasonText(svc.locationsReason, svc.locationsMessage) })
-      if (prov && prov.importLabel !== "") r.push({ kind: "addConfig" })
+      addRow(r)
       return r
     }
     // A provider with one group (config files) goes straight to its items.
@@ -129,7 +133,7 @@ Panel {
       else r.push({ kind: "randomGroup", group: group })
       if (prov && prov.fastest) r.push({ kind: "fastest", group: group })
       for (var i = 0; i < group.items.length; i++) r.push({ kind: "item", group: group, item: group.items[i] })
-      if (prov && prov.importLabel !== "") r.push({ kind: "addConfig" })
+      addRow(r)
       return r
     }
     if (query === "") r.push({ kind: "random" })
@@ -138,8 +142,24 @@ Panel {
     for (var c = 0; c < filteredGroups.length; c++) if (filteredGroups[c].id === current) r.push({ kind: "group", group: filteredGroups[c] })
     for (var g = 0; g < filteredGroups.length; g++) if (filteredGroups[g].id !== current) r.push({ kind: "group", group: filteredGroups[g] })
     if (filteredGroups.length === 0) r.push({ kind: "note", text: strings.t("picker.none") })
-    if (prov && prov.importLabel !== "" && query === "") r.push({ kind: "addConfig" })
+    if (query === "") addRow(r)
     return r
+  }
+
+  // The picker's last row: the provider's own import, or for the file
+  // providers "Add your own VPN".
+  function addRow(r) {
+    if (Model.showsImport(prov)) r.push({ kind: "addConfig" })
+    else if (prov && prov.byo) r.push({ kind: "addOwn" })
+  }
+
+  // The file picker is a window of its own, so the panel steps aside for it,
+  // and comes back afterwards on the launch row.
+  function addOwnVpn() {
+    if (svc.adding) return
+    if (picking) closePicker()
+    root.close()
+    svc.addOwnVpn(strings.t("add.own"))
   }
 
   function selectable(row) { return row && row.kind !== "header" && row.kind !== "note" && row.kind !== "error" }
@@ -220,6 +240,7 @@ Panel {
     case "fastest": choose("fastest", row.group, null); break
     case "item": choose("item", row.group, row.item); break
     case "addConfig": svc.importForProvider(); break
+    case "addOwn": addOwnVpn(); break
     }
   }
 
@@ -318,6 +339,11 @@ Panel {
       if (Model.isChosen(svc.location, svc.providerId, "item", row.group.id, row.item.id)) v.action = "\u{F012C}"
       break
     case "addConfig": v.glyph = "\u{F0415}"; v.label = prov ? prov.importLabel : ""; break
+    case "addOwn":
+      v.glyph = "\u{F0415}"
+      v.label = strings.t("add.own")
+      v.detail = svc.adding ? strings.t("add.own.waiting") : strings.t("add.own.detail")
+      break
     }
     return v
   }
@@ -343,6 +369,11 @@ Panel {
     panelOpen: root.opened
     // A location chosen in the picker takes the panel back to the main view.
     onApplyingChanged: if (!applying && root.picking && lastError === "") root.closePicker()
+    onAddDone: function(reopen) {
+      if (!reopen) return
+      root.open()
+      Qt.callLater(function() { root.cursorActive = true; root.cursor = root.firstSelectable() })
+    }
   }
 
   Timer {
@@ -419,6 +450,7 @@ Panel {
         else if (t === "v" || t === "V") svc.toggleVpn()
         else if (t === "b" || t === "B") svc.cycleEngine(1)
         else if (t === "p" || t === "P") root.openPicker()
+        else if (t === "a" || t === "A") root.addOwnVpn()
         else if (t === "r" || t === "R") svc.refresh()
       }
 

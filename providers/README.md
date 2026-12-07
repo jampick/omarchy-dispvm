@@ -15,6 +15,12 @@ itself not ready and the panel shows the WireGuard files instead. If nothing is
 ready, it shows the first provider you can set up from the panel, with its
 "Add ..." row.
 
+"Add your own VPN" in the panel (`dispvm vpn add`) reads each file it is given,
+and hands WireGuard configs to `wireguard import` and OpenVPN ones to `openvpn
+import`, by those ids. A provider of yours with one of those ids gets them
+instead. Those two get no "Add ..." row of their own in the panel (the status
+marks them `byo: true`); any other provider with an `import` keeps its row.
+
 ## Where they live
 
 A provider is a directory with one executable file in it called `provider`:
