@@ -150,6 +150,35 @@ eq('a bad reason becomes error', M.parseAddResult('{"ok":false,"reason":"$(x)"}'
 eq('add reasons are translated', ['not-vpn', 'key-only', 'nothing-added'].map(M.isKnownReason), [true, true, true])
 eq('cancel and needs-terminal are handled, not shown', ['cancelled', 'needs-terminal'].map(M.isKnownReason), [false, false])
 
+// --- launches still starting ---
+const starting = M.parseStatus(JSON.stringify({
+  vms: [{ id: 'aaaaaaaa', engine: 'chromium', net: 'vpn', num: '1234', location: 'Zurich' }],
+  starting: [
+    { id: 'aaaaaaaa', stage: 'window', since: 100 },
+    { id: 'bbbbbbbb', stage: 'tor', percent: 45, engine: 'tor', net: 'tor-vpn', num: '5678', providerName: 'Proton VPN', place: 'Zurich', since: 200 },
+    { id: 'cccccccc', stage: 'reboot-the-host' },
+    { id: '../x', stage: 'vm' },
+    { id: 'dddddddd', stage: 'vpn', providerName: 'Proton VPN<img src=x>', place: 'Zurich\u0000', percent: 'lots' }
+  ]
+}))
+eq('a starting launch with a VM gets its stage', [starting.vms[0].id, starting.vms[0].stage], ['aaaaaaaa', 'window'])
+eq('one without a VM yet is a row of its own', starting.vms.map(v => v.id), ['aaaaaaaa', 'bbbbbbbb', 'dddddddd'])
+eq('unknown stages and bad ids are dropped', starting.starting, 3)
+eq('a VM that is up has no stage', M.parseStatus(JSON.stringify({ vms: [{ id: 'aaaaaaaa' }] })).vms[0].stage, '')
+eq('tor with its percentage', M.stageText(starting.vms[1]), { key: 'stage.tor.percent', args: [45] })
+eq('tor without one', M.stageText({ stage: 'tor', percent: -1 }), { key: 'stage.tor', args: [] })
+eq('vpn with provider and place', M.stageText(starting.vms[2]), { key: 'stage.vpn.place', args: ['Proton VPN<img src=x>', 'Zurich'] })
+eq('a percentage that is not a number is dropped', starting.vms[2].percent, -1)
+eq('vpn without a place', M.stageText({ stage: 'vpn', providerName: 'Proton VPN', place: '' }), { key: 'stage.vpn.provider', args: ['Proton VPN'] })
+eq('the other stages', ['prepare', 'vm', 'window'].map(s => M.stageText({ stage: s }).key), ['stage.prepare', 'stage.vm', 'stage.window'])
+eq('no stage, no text', M.stageText({ stage: '' }), null)
+eq('a percentage over 100 is dropped', M.parseStarting({ id: 'eeeeeeee', stage: 'tor', percent: 400 }).percent, -1)
+
+// --- Keys and Coloured borders ---
+eq('desktop options default to off', M.parseStatus('{}').desktop, { keys: 'off', borders: 'off' })
+eq('hand-written is its own state', M.parseStatus('{"desktop":{"keys":"hand","borders":"on"}}').desktop, { keys: 'hand', borders: 'on' })
+eq('anything else is off', M.parseStatus('{"desktop":{"keys":true,"borders":"yes"}}').desktop, { keys: 'off', borders: 'off' })
+
 console.log()
 if (fail === 0) console.log('ALL PASS')
 else { console.log(`${fail} FAILED`); process.exit(1) }

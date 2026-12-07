@@ -92,5 +92,25 @@
   "add.own.waiting": "Waiting for the file picker…",
   "reason.not-vpn": "That is not a VPN config. Pick the WireGuard .conf or OpenVPN .ovpn your VPN gave you, or a .zip or folder of them.",
   "reason.key-only": "That is only a WireGuard key. A tunnel also needs the server's public key and address: download a WireGuard config from your VPN's website.",
-  "reason.nothing-added": "None of those files could be added."
+  "reason.nothing-added": "None of those files could be added.",
+  "tooltip.starting": {
+    "one": "Disposable VM: %1 starting",
+    "other": "Disposable VM: %1 starting"
+  },
+  "vm.starting": "starting",
+  "stage.prepare": "Setting up its network",
+  "stage.vpn": "Connecting to the VPN",
+  "stage.vpn.provider": "Connecting to %1",
+  "stage.vpn.place": "Connecting to %1, %2",
+  "stage.tor": "Connecting to Tor",
+  "stage.tor.percent": "Tor %1%",
+  "stage.vm": "Starting the VM",
+  "stage.window": "Opening the window",
+  "section.desktop": "Desktop",
+  "desktop.keys": "Keys",
+  "desktop.keys.detail": "Super+Shift+Enter a disposable browser (the normal one stays on Super+Shift+B), Super+Ctrl+Shift+Enter this panel",
+  "desktop.keys.hand": "Set by hand in ~/.config/hypr/bindings.lua. The panel leaves those lines alone.",
+  "desktop.borders": "Coloured borders",
+  "desktop.borders.detail": "Red around disposable windows, purple around Tor Browser",
+  "desktop.borders.hand": "Set by hand in ~/.config/hypr/hyprland.lua. The panel leaves that line alone."
 }

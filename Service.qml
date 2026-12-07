@@ -23,6 +23,8 @@ Item {
 
   property var status: Model.emptyStatus()
   readonly property var vms: status.vms
+  // Launches whose window has not mapped yet; they are in vms too, with a stage.
+  readonly property int startingCount: status.starting
   readonly property var settingsData: status.settings
   readonly property bool ready: status.valid && status.doctor.ready
   readonly property var setupNeeds: status.valid ? Model.setupNeeds(status.doctor) : []
@@ -83,6 +85,23 @@ Item {
     setOption("engine", engines[(i + (step < 0 ? engines.length - 1 : 1)) % engines.length])
   }
   function toggleVpn() { setOption("vpn", !status.settings.vpn) }
+
+  // The Keys and Coloured borders options: bin/dispvm writes or removes its
+  // marked block in ~/.config/hypr and reloads Hyprland. Lines the user wrote
+  // by hand ("hand") are theirs, so the switch does nothing then.
+  readonly property bool desktopBusy: desktopProc.running
+  function toggleDesktop(option) {
+    if (desktopProc.running || (option !== "keys" && option !== "borders")) return
+    var state = status.desktop[option]
+    if (state === "hand") return
+    var next = JSON.parse(JSON.stringify(status))
+    next.desktop[option] = state === "on" ? "off" : "on"
+    status = next
+    lastError = ""
+    lastErrorMessage = ""
+    desktopProc.command = [root.runner, root.dispvm, option, state === "on" ? "off" : "on", "--json"]
+    desktopProc.running = true
+  }
   function cycleProvider(step) {
     if (providers.length < 2) return
     var i = 0
@@ -185,7 +204,7 @@ Item {
   }
 
   Timer {
-    interval: root.panelOpen ? 4000 : 30000
+    interval: root.panelOpen || root.startingCount > 0 ? 4000 : 30000
     running: root.panelOpen || root.vms.length > 0
     repeat: true
     onTriggered: root.refresh()
@@ -214,6 +233,18 @@ Item {
       onStreamFinished: {
         var r = Model.parseResult(text)
         if (!r.ok && text.trim() !== "") { root.lastError = r.reason; root.lastErrorMessage = r.message }
+      }
+    }
+    onExited: root.refresh()
+  }
+
+  Process {
+    id: desktopProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var r = Model.parseResult(text)
+        if (!r.ok) { root.lastError = r.reason; root.lastErrorMessage = r.message }
       }
     }
     onExited: root.refresh()

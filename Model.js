@@ -17,6 +17,9 @@ var MAX_CHOICES = 12
 var ENGINES = ["chromium", "firefox", "tor"]
 var NETS = ["open", "vpn", "tor", "tor-vpn"]
 var LOCATION_MODES = ["random", "group", "fastest", "item"]
+// What a launch is doing before its window maps; see "launch progress" in bin/dispvm.
+var STAGES = ["prepare", "vpn", "tor", "vm", "window"]
+var DESKTOP_STATES = ["on", "off", "hand"]
 
 function _json(text) {
   try { return JSON.parse(String(text || "")) } catch (e) { return null }
@@ -44,6 +47,8 @@ function emptyStatus() {
     provider: "",
     location: null,
     vms: [],
+    starting: 0,
+    desktop: { keys: "off", borders: "off" },
     theme: { color: "", scheme: "dark" }
   }
 }
@@ -90,8 +95,28 @@ function parseStatus(text) {
       location: _str(v.location, MAX_NAME * 2),
       exit: /^dispvm-exit-[a-z0-9-]{1,40}$/.test(String(v.exit || "")) ? v.exit : "",
       started: _int(v.started, 0, 4102444800, 0),
-      sharedWith: 0
+      sharedWith: 0,
+      stage: "", percent: -1, providerName: "", place: ""
     })
+  }
+  // Launches still on their way. One whose VM already runs gets its stage;
+  // the rest are rows of their own, so the panel shows a launch at once.
+  var starting = raw.starting instanceof Array ? raw.starting : []
+  for (var si = 0; si < starting.length && si < MAX_VMS; si++) {
+    var st = parseStarting(starting[si])
+    if (!st) continue
+    var found = null
+    for (var vi = 0; vi < s.vms.length; vi++) if (s.vms[vi].id === st.id) found = s.vms[vi]
+    if (!found) {
+      if (s.vms.length >= MAX_VMS) continue
+      found = { id: st.id, net: st.net, engine: st.engine, num: st.num, location: "", exit: "", started: st.since, sharedWith: 0 }
+      s.vms.push(found)
+    }
+    found.stage = st.stage
+    found.percent = st.percent
+    found.providerName = st.providerName
+    found.place = st.place
+    s.starting++
   }
   // A VPN exit that more than one window uses: a config file carries one
   // tunnel, so windows on the same file share it.
@@ -100,10 +125,43 @@ function parseStatus(text) {
     for (var b = 0; b < s.vms.length; b++) if (a !== b && s.vms[b].exit === s.vms[a].exit) s.vms[a].sharedWith++
   }
 
+  var desk = raw.desktop || {}
+  s.desktop.keys = DESKTOP_STATES.indexOf(desk.keys) !== -1 ? desk.keys : "off"
+  s.desktop.borders = DESKTOP_STATES.indexOf(desk.borders) !== -1 ? desk.borders : "off"
+
   var th = raw.theme || {}
   s.theme.color = /^#[0-9a-fA-F]{6}$/.test(String(th.color || "")) ? th.color : ""
   s.theme.scheme = th.scheme === "light" ? "light" : "dark"
   return s
+}
+
+function parseStarting(v) {
+  if (!v || typeof v !== "object") return null
+  if (!/^[0-9a-f]{8}$/.test(String(v.id || "")) || STAGES.indexOf(v.stage) === -1) return null
+  return {
+    id: v.id,
+    stage: v.stage,
+    percent: v.percent === null || v.percent === undefined ? -1 : _int(v.percent, 0, 100, -1),
+    net: NETS.indexOf(v.net) !== -1 ? v.net : "open",
+    engine: ENGINES.indexOf(v.engine) !== -1 ? v.engine : "chromium",
+    num: /^[0-9]{4}$/.test(String(v.num || "")) ? String(v.num) : "",
+    providerName: _str(v.providerName, 48),
+    place: _str(v.place, MAX_NAME),
+    since: _int(v.since, 0, 4102444800, 0)
+  }
+}
+
+// What a starting VM's row says, as an i18n key and its arguments, or null
+// for a VM that is up.
+function stageText(vm) {
+  if (!vm || STAGES.indexOf(vm.stage) === -1) return null
+  if (vm.stage === "vpn") {
+    if (vm.providerName !== "" && vm.place !== "") return { key: "stage.vpn.place", args: [vm.providerName, vm.place] }
+    if (vm.providerName !== "") return { key: "stage.vpn.provider", args: [vm.providerName] }
+    return { key: "stage.vpn", args: [] }
+  }
+  if (vm.stage === "tor") return vm.percent >= 0 ? { key: "stage.tor.percent", args: [vm.percent] } : { key: "stage.tor", args: [] }
+  return { key: "stage." + vm.stage, args: [] }
 }
 
 // The saved location choice: random anywhere, random in a group, the
@@ -308,5 +366,5 @@ if (typeof module !== "undefined") {
     filterGroups: filterGroups, minutesSince: minutesSince, setupNeeds: setupNeeds, reasonKey: reasonKey,
     emptyStatus: emptyStatus, parseProvider: parseProvider, optionValue: optionValue, optionLabel: optionLabel,
     nextChoice: nextChoice, findProvider: findProvider, isKnownReason: isKnownReason,
-    showsImport: showsImport, parseAddResult: parseAddResult }
+    showsImport: showsImport, parseAddResult: parseAddResult, parseStarting: parseStarting, stageText: stageText }
 }

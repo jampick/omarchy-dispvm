@@ -235,6 +235,234 @@ eq 'and not shown either' "$(echo "$out" | grep -c "$K")" 0
 cp "$tmp/add/home.txt" "$tmp/add/work.conf"
 eq 'dispvm vpn import adds through the current provider' "$(XDG_CONFIG_HOME="$byo" "$dispvm" vpn import "$tmp/add/work.conf")" 'added files/work'
 
+# --- Keys and Coloured borders: marked blocks in ~/.config/hypr ---
+# HOME and XDG_CONFIG_HOME are the temporary ones, so this is never the real
+# ~/.config/hypr. A fake hyprctl logs reloads and answers configerrors from a
+# file; it reports an error while bindings.lua holds the word BREAKME.
+hy="$XDG_CONFIG_HOME/hypr"; mkdir -p "$hy"
+printf -- '-- my bindings\no.bind("SUPER + B", "Browser", "chromium")\n' > "$hy/bindings.lua"
+printf -- '-- my hyprland\nrequire("hypr.bindings")\n' > "$hy/hyprland.lua"
+cp "$hy/bindings.lua" "$tmp/bindings.orig"; cp "$hy/hyprland.lua" "$tmp/hyprland.orig"
+cat > "$tmp/bin/hyprctl" <<EOF2
+#!/bin/sh
+echo "\$*" >> "$tmp/hyprctl.log"
+case "\$*" in
+  *configerrors*) if grep -q BREAKME "$hy/bindings.lua"; then echo '["bindings.lua:9: unexpected symbol"]'
+                  elif [ -f "$tmp/old-error" ]; then echo '["looknfeel.lua:3: old trouble"]'; else echo '[""]'; fi ;;
+esac
+EOF2
+chmod +x "$tmp/bin/hyprctl"
+export HYPRLAND_INSTANCE_SIGNATURE=fake-test-instance
+baks() { ls "$hy" | grep -c "^$1.bak\." ; }
+eq 'keys are off on a fresh install' "$("$dispvm" keys status)" off
+eq 'and so are borders' "$("$dispvm" borders status)" off
+eq 'status carries both' "$("$dispvm" status | jq -c .desktop)" '{"keys":"off","borders":"off"}'
+out="$("$dispvm" keys on --json)"
+eq 'keys on' "$(jq -c '{ok, state, changed}' <<< "$out")" '{"ok":true,"state":"on","changed":true}'
+eq 'one marked block' "$(grep -c '^-- BEGIN jampick.dispvm keys (managed by the Disposable VM panel)$' "$hy/bindings.lua")/$(grep -c '^-- END jampick.dispvm keys$' "$hy/bindings.lua")" 1/1
+eq 'rebind for the browser key, bind for the panel' "$(grep -c '^o.rebind("SUPER + SHIFT + RETURN", "Disposable browser (VM)", ".*/bin/dispvm" .. " launch")$' "$hy/bindings.lua")$(grep -c '^o.bind("SUPER + CTRL + SHIFT + RETURN", "Disposable VM panel", { panel = "jampick.dispvm" })$' "$hy/bindings.lua")" 11
+eq 'the user lines are still first' "$(head -2 "$hy/bindings.lua")" "$(cat "$tmp/bindings.orig")"
+eq 'backed up first' "$(baks bindings.lua)" 1
+eq 'the backup is the file as it was' "$(cat "$hy"/bindings.lua.bak.*)" "$(cat "$tmp/bindings.orig")"
+eq 'Hyprland reloaded' "$(grep -c '^reload' "$tmp/hyprctl.log")" 1
+luac -p "$hy/bindings.lua" 2>/dev/null; eq 'the file is still Lua' "$?" 0
+eq 'status says on' "$("$dispvm" keys status)" on
+eq 'on twice' "$("$dispvm" keys on --json | jq -c '{ok, changed}')" '{"ok":true,"changed":false}'
+eq 'adds no second block' "$(grep -c 'BEGIN jampick.dispvm keys' "$hy/bindings.lua")" 1
+eq 'and no second backup' "$(baks bindings.lua)" 1
+eq 'keys off' "$("$dispvm" keys off --json | jq -c '{ok, state, changed}')" '{"ok":true,"state":"off","changed":true}'
+eq 'gives back the file exactly as it was' "$(cmp -s "$hy/bindings.lua" "$tmp/bindings.orig" && echo same)" same
+eq 'backed up again' "$(baks bindings.lua)" 2
+eq 'off twice changes nothing' "$("$dispvm" keys off --json | jq -c '{ok, changed}')" '{"ok":true,"changed":false}'
+
+# A block the user moved into the middle of the file comes out cleanly too.
+"$dispvm" keys on >/dev/null; printf -- '-- after\n' >> "$hy/bindings.lua"
+"$dispvm" keys off >/dev/null
+eq 'a block followed by other lines' "$(cat "$hy/bindings.lua")" "$(cat "$tmp/bindings.orig"; echo; echo '-- after')"
+cp "$tmp/bindings.orig" "$hy/bindings.lua"
+
+# The owner's own lines, written before this option existed.
+cat >> "$hy/bindings.lua" <<'EOF2'
+
+-- Disposable VM plugin (jampick.dispvm): a browser in a throwaway micro VM, set up from its panel.
+-- The normal browser is still on SUPER+SHIFT+B.
+o.rebind("SUPER + SHIFT + RETURN", "Disposable browser (VM)", os.getenv("HOME") .. "/.config/omarchy/plugins/jampick.dispvm/bin/dispvm launch")
+o.bind("SUPER + CTRL + SHIFT + RETURN", "Disposable VM panel", { panel = "jampick.dispvm" })
+EOF2
+cp "$hy/bindings.lua" "$tmp/bindings.hand"; n="$(baks bindings.lua)"
+eq 'hand-written lines are seen' "$("$dispvm" keys status)" hand
+eq 'and reported in status' "$("$dispvm" status | jq -r .desktop.keys)" hand
+out="$("$dispvm" keys on)"
+eq 'on then only says so' "$(grep -c 'written by hand' <<< "$out")" 1
+eq 'and leaves the file alone' "$(cmp -s "$hy/bindings.lua" "$tmp/bindings.hand" && echo same)" same
+eq 'without a backup' "$(baks bindings.lua)" "$n"
+"$dispvm" keys off >/dev/null
+eq 'off leaves hand-written lines alone too' "$(cmp -s "$hy/bindings.lua" "$tmp/bindings.hand" && echo same)" same
+sed -i 's/^o\./-- o./' "$hy/bindings.lua"
+eq 'commented-out lines do not count' "$("$dispvm" keys status)" off
+cp "$tmp/bindings.orig" "$hy/bindings.lua"
+
+# Hyprland reports an error after the change: the backup goes back.
+sed -i '1i -- BREAKME' "$hy/bindings.lua"; cp "$hy/bindings.lua" "$tmp/bindings.break"; : > "$tmp/hyprctl.log"
+# BREAKME makes the fake report an error before the change as well as after:
+# an old error, which must not undo the change.
+eq 'an error that was there before does not undo the change' "$("$dispvm" keys on --json | jq -c '{ok, state}')" '{"ok":true,"state":"on"}'
+cp "$tmp/bindings.break" "$hy/bindings.lua"; sed -i '1d' "$hy/bindings.lua"
+cat > "$tmp/bin/hyprctl" <<EOF2
+#!/bin/sh
+echo "\$*" >> "$tmp/hyprctl.log"
+case "\$*" in
+  *configerrors*) if grep -q 'BEGIN jampick.dispvm' "$hy/bindings.lua"; then echo '["bindings.lua:9: unexpected symbol"]'; else echo '[""]'; fi ;;
+esac
+EOF2
+: > "$tmp/hyprctl.log"
+out="$("$dispvm" keys on --json)"; rc=$?
+eq 'a new config error fails' "$rc/$(jq -c '{ok, reason, state}' <<< "$out")" '1/{"ok":false,"reason":"config-errors","state":"off"}'
+eq 'and names the error' "$(jq -r .message <<< "$out" | grep -c 'unexpected symbol')" 1
+eq 'the backup is put back' "$(cmp -s "$hy/bindings.lua" "$tmp/bindings.orig" && echo same)" same
+eq 'and Hyprland reloaded twice' "$(grep -c '^reload' "$tmp/hyprctl.log")" 2
+
+# Without a running Hyprland the change is made, for its next start.
+out="$(env -u HYPRLAND_INSTANCE_SIGNATURE "$dispvm" keys on)"
+eq 'no Hyprland: written, and said so' "$(grep -c 'not running here' <<< "$out")/$("$dispvm" keys status)" 1/on
+env -u HYPRLAND_INSTANCE_SIGNATURE "$dispvm" keys off >/dev/null
+
+# bindings.lua kept in a dotfiles folder and linked: the link stays a link.
+mkdir -p "$tmp/dots"; mv "$hy/bindings.lua" "$tmp/dots/bindings.lua"; ln -s "$tmp/dots/bindings.lua" "$hy/bindings.lua"
+env -u HYPRLAND_INSTANCE_SIGNATURE "$dispvm" keys on >/dev/null
+eq 'written through a symlink' "$([ -L "$hy/bindings.lua" ] && grep -c 'BEGIN jampick.dispvm keys' "$tmp/dots/bindings.lua")" 1
+env -u HYPRLAND_INSTANCE_SIGNATURE "$dispvm" keys off >/dev/null
+rm "$hy/bindings.lua"; mv "$tmp/dots/bindings.lua" "$hy/bindings.lua"
+
+# Installed where the README puts it, the lines use $HOME, like the manual ones.
+inst="$HOME/.config/omarchy/plugins/jampick.dispvm"; mkdir -p "$inst"
+cp -r "$here/bin" "$here/hypr" "$inst/"
+env -u HYPRLAND_INSTANCE_SIGNATURE "$inst/bin/dispvm" keys on >/dev/null
+eq 'paths from $HOME' "$(grep -c '^o.rebind("SUPER + SHIFT + RETURN", "Disposable browser (VM)", os.getenv("HOME") .. "/.config/omarchy/plugins/jampick.dispvm/bin/dispvm" .. " launch")$' "$hy/bindings.lua")" 1
+env -u HYPRLAND_INSTANCE_SIGNATURE "$inst/bin/dispvm" borders on >/dev/null
+eq 'borders: a marked block in hyprland.lua' "$(grep -c '^-- BEGIN jampick.dispvm borders ' "$hy/hyprland.lua")" 1
+eq 'that loads hypr/dispvm.lua' "$(grep -c '^  local f = os.getenv("HOME") .. "/.config/omarchy/plugins/jampick.dispvm/hypr/dispvm.lua"$' "$hy/hyprland.lua")" 1
+luac -p "$hy/hyprland.lua" 2>/dev/null; eq 'hyprland.lua is still Lua' "$?" 0
+# Run the block under plain Lua: it loads dispvm.lua when it is there, and
+# skips it once the plugin is removed, rather than breaking the config.
+blk="$(sed -n '/^-- BEGIN jampick.dispvm borders/,/^-- END/p' "$hy/hyprland.lua")"
+lua_run() { lua -e "hl = { window_rule = function() n = (n or 0) + 1 end }"$'\n'"$blk"$'\n'"print(n or 0)"; }
+eq 'the block loads the six border rules' "$(lua_run)" 6
+mv "$inst/hypr" "$inst/hypr.gone"
+eq 'and nothing, without error, once the plugin is gone' "$(lua_run 2>&1)" 0
+mv "$inst/hypr.gone" "$inst/hypr"
+env -u HYPRLAND_INSTANCE_SIGNATURE "$inst/bin/dispvm" borders off >/dev/null
+env -u HYPRLAND_INSTANCE_SIGNATURE "$inst/bin/dispvm" keys off >/dev/null
+eq 'borders off restores hyprland.lua' "$(cmp -s "$hy/hyprland.lua" "$tmp/hyprland.orig" && echo same)" same
+printf 'dofile(os.getenv("HOME") .. "/.config/omarchy/plugins/jampick.dispvm/hypr/dispvm.lua")\n' >> "$hy/hyprland.lua"
+eq 'a hand-written dofile line is seen' "$("$dispvm" borders status)" hand
+cp "$tmp/hyprland.orig" "$hy/hyprland.lua"
+rm -rf "$HOME/.config/omarchy"
+unset HYPRLAND_INSTANCE_SIGNATURE
+
+# --- a launch shows what it is doing until its window maps ---
+# Everything a launch touches is faked in its own bin folder: podman (networks,
+# exits, the relay and the VM), waypipe (a socket), notify-send (a log). The
+# VPN is a provider whose select takes two seconds, tor's log climbs from 0
+# to 45 to 100%, and the relay logs the browser's connection a second after
+# the VM starts. Nothing here reaches a real container or the desktop.
+lb="$tmp/launchbin"; mkdir -p "$lb"; lt="$tmp/launch"; mkdir -p "$lt"
+cat > "$lb/podman" <<EOF2
+#!/bin/bash
+echo "\$*" >> "$lt/podman.log"
+case "\$1 \$2" in
+  "network exists") [ "\$3" = dispvm-out ] ;;
+  "network inspect") echo "10.89.7.0/24" ;;
+  "network ls"|"ps -a") ;;
+  "ps --filter") echo "[]" ;;
+  "container exists") exit 1 ;;
+  "image exists") exit 0 ;;
+  "inspect "*) echo true ;;
+  "logs dispvm-exit-tor-"*)
+      n=\$(( \$(cat "$lt/torlog" 2>/dev/null || echo 0) + 1 )); echo \$n > "$lt/torlog"
+      echo "Bootstrapped 0% (starting): Starting"
+      [ \$n -ge 5 ] && echo "Bootstrapped 45% (requesting_descriptors): Asking for relay descriptors"
+      [ \$n -ge 11 ] && echo "Bootstrapped 100% (done): Done"
+      exit 0 ;;
+  "logs dispvm-bridge-"*)
+      echo "socat[1] N listening on AF=2 0.0.0.0:7000"
+      [ -f "$lt/vm" ] && [ \$(( \$(date +%s) - \$(stat -c %Y "$lt/vm") )) -ge 1 ] && echo "socat[1] N accepting connection from AF=2 10.89.7.10:4242"
+      exit 0 ;;
+  "run --rm") [ -f "$lt/vm-fails" ] && exit 125; touch "$lt/vm"; sleep 4; rm -f "$lt/vm" ;;
+  *) exit 0 ;;
+esac
+EOF2
+cat > "$lb/waypipe" <<'EOF2'
+#!/bin/bash
+case "$*" in *--help*) echo "--secctx"; exit 0 ;; esac
+sock=""; while [ $# -gt 0 ]; do [ "$1" = -s ] && sock=$2; shift; done
+[ -n "$sock" ] || exit 1
+exec python3 -c 'import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(60)' "$sock"
+EOF2
+printf '#!/bin/sh\nprintf "%%s|" "$@" >> "%s"; echo >> "%s"\n' "$lt/notify.log" "$lt/notify.log" > "$lb/notify-send"
+chmod +x "$lb"/*
+lc="$tmp/launchconf"; mkdir -p "$lc/dispvm/providers/slow"
+cat > "$lc/dispvm/providers/slow/provider" <<EOF2
+#!/bin/sh
+case "\$1" in
+  describe) echo '{"contract":1,"name":"Slow VPN","order":1,"exit":"wireguard"}' ;;
+  status) echo '{"ok":true,"ready":true}' ;;
+  locations) echo '{"ok":true,"groups":[{"id":"CH","name":"Switzerland","items":[{"id":"zrh","name":"Zurich"}]}]}' ;;
+  select) sleep 2
+          if [ -f "$lt/select-fails" ]; then echo '{"ok":false,"reason":"unreachable","message":"the VPN service did not answer"}'; exit 1; fi
+          printf '[Interface]\nPrivateKey = x\n[Peer]\nEndpoint = 192.0.2.1:51820\n' > "\$DISPVM_EXIT_DIR/wg.conf"; echo '{"ok":true,"label":"Zurich"}' ;;
+  *) echo '{"ok":true,"changed":false}' ;;
+esac
+EOF2
+chmod +x "$lc/dispvm/providers/slow/provider"
+lrun() { XDG_CONFIG_HOME="$lc" PATH="$lb:$PATH" "$dispvm" "$@"; }
+lrun set provider slow; lrun set vpn true; lrun set engine tor; lrun vpn select CH zrh >/dev/null
+# Every stage the status shows, sampled while the launch runs, in order.
+watch_stages() {
+    local last="" s
+    for _ in $(seq 120); do
+        s="$(lrun status | jq -r '.starting[0] // empty | [.stage, (.percent // "" | tostring)] | join(" ")')"
+        [ -n "$s" ] && [ "$s" != "$last" ] && { echo "$s"; last=$s; }
+        [ -z "$s" ] && [ -n "$last" ] && ! kill -0 "$1" 2>/dev/null && break
+        [ -z "$s" ] && [ -n "$last" ] && [ "${last%% *}" = window ] && break
+        sleep 0.15
+    done
+}
+lrun launch </dev/null >/dev/null 2>&1 & lp=$!
+# "tor" before tor has logged anything is too short to sample reliably.
+stages="$(watch_stages $lp | sed 's/ *$//' | grep -vx tor | uniq | tr '\n' ',')"
+eq 'stages of a Tor over VPN launch' "$stages" 'prepare,vpn,tor 0,tor 45,vm,window,'
+wait $lp; rc=$?
+eq 'the window maps and the state goes' "$(lrun status | jq -c .starting)" '[]'
+eq 'a launch that worked' "$rc" 0
+eq 'sends no notification' "$(cat "$lt/notify.log" 2>/dev/null)" ''
+
+# The VPN stage names the provider and the place.
+lrun set engine chromium
+lrun launch </dev/null >/dev/null 2>&1 & lp=$!
+for _ in $(seq 40); do v="$(lrun status | jq -r '.starting[0] // empty | select(.stage == "vpn") | "\(.providerName), \(.place)"')"; [ -n "$v" ] && break; sleep 0.1; done
+eq 'connecting to the VPN, and where' "$v" 'Slow VPN, Zurich'
+id="$(lrun status | jq -r '.starting[0].id')"
+# Stopped from the panel while still starting: gone, and not a failure.
+lrun stop "$id"; wait $lp
+eq 'a launch stopped while starting leaves nothing' "$(lrun status | jq -c .starting)/$(ls "$XDG_RUNTIME_DIR/dispvm" | grep -c '^[0-9a-f]\{8\}$')" '[]/0'
+eq 'and sends no notification' "$(cat "$lt/notify.log" 2>/dev/null)" ''
+
+# A launch that fails says why, once, in plain words.
+touch "$lt/select-fails"
+lrun launch </dev/null >/dev/null 2>&1; rc=$?
+eq 'a failed launch exits non-zero' "$rc" 1
+eq 'one notification' "$(grep -c . "$lt/notify.log")" 1
+eq 'with the reason' "$(grep -c 'Slow VPN could not connect to Zurich: the VPN service did not answer' "$lt/notify.log")" 1
+eq 'and no state left behind' "$(lrun status | jq -c .starting)" '[]'
+rm -f "$lt/select-fails"; : > "$lt/notify.log"
+touch "$lt/vm-fails"; lrun set vpn false
+lrun launch </dev/null >/dev/null 2>&1
+eq 'a VM that does not start is reported too' "$(grep -c 'did not start' "$lt/notify.log")" 1
+eq 'saying so' "$(grep -c 'The VM stopped before its window opened' "$lt/notify.log")" 1
+rm -f "$lt/vm-fails"
+eq 'the log says what happened at each stage' "$(grep -c '^stage: ' "$XDG_RUNTIME_DIR/dispvm.log" | awk '$1 > 10 { print "yes" }')" yes
+
 # --- setup: installs only what is missing, through sudo, in a terminal ---
 # A PATH with just what dispvm needs, plus fakes: podman (logs builds),
 # sudo (logs, then runs the command) and pacman (logs). No krun, no waypipe.

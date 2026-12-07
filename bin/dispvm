@@ -17,6 +17,12 @@
 #                       the file picker (or a prompt without a display)
 #   dispvm vpn providers|status|locations|pick|option KEY VALUE|import [ARGS]
 #   dispvm vpn select --random | GROUP --random | GROUP | GROUP ITEM
+#   dispvm keys on|off|status [--json]
+#                       Super+Shift+Enter for a disposable browser and
+#                       Super+Ctrl+Shift+Enter for the panel, as a marked
+#                       block in ~/.config/hypr/bindings.lua (backed up first)
+#   dispvm borders on|off|status [--json]
+#                       the red and purple borders, the same way in hyprland.lua
 #
 # Every VM gets a network of its own: an internal podman network with no route
 # anywhere, holding only the VM, the relay for its window and its exit. The
@@ -59,7 +65,13 @@ MAX_LOAD=90
 # Tests set this to tell their windows apart from real ones.
 TITLE_TAG="${DISPVM_TITLE_TAG:-}"
 
-die() { echo "dispvm: $*" >&2; exit 1; }
+# A launch keeps the first reason it failed for, for the notification; a die
+# in a subshell is often followed by a vaguer one in its caller.
+die() {
+    echo "dispvm: $*" >&2
+    [ -n "${DIR:-}" ] && [ -d "$DIR" ] && [ ! -e "$DIR/error" ] && printf '%s\n' "$*" > "$DIR/error" 2>/dev/null
+    exit 1
+}
 
 # Tell the bar widget something changed, if the shell is running. Never fails.
 ping_shell() { command -v omarchy-shell >/dev/null && omarchy-shell -q jampick.dispvm refresh >/dev/null 2>&1 || true; }
@@ -213,26 +225,31 @@ location_setting() { # provider
         else {mode: "fastest", group, groupName: (.label // .group)} end' "$VPN_DIR/active.json" 2>/dev/null || true
 }
 
-# One line per place a random pick may land, "group<TAB>item" (item empty for
-# a group without items), from the provider's locations. Busy ones are left
-# out; an unknown load counts as fine.
+# One line per place a random pick may land, "group<TAB>name<TAB>item" (item
+# empty for a group without items, and last, since read folds empty fields
+# between tabs; name is the item's, else the group's, for the panel), from the
+# provider's locations. Busy ones are left out; an
+# unknown load counts as fine.
 location_pool() { # provider [group]
     provider "$1" locations | jq -r --arg g "${2:-}" --argjson max "$MAX_LOAD" '
+        def clean: tostring | gsub("[\\t\\n\\r]"; " ") | .[0:64] | if . == "" then "?" else . end;
         select(.ok == true) | .groups[]? | select($g == "" or .id == $g) |
         if (.items | length) > 0 then
-            . as $grp | .items[] | select((.load // -1) <= $max) | "\($grp.id)\t\(.id)"
-        else select((.load // -1) <= $max) | "\(.id)\t" end'
+            . as $grp | .items[] | select((.load // -1) <= $max) | "\($grp.id)\t\(.name // .id | clean)\t\(.id)"
+        else select((.load // -1) <= $max) | "\(.id)\t\(.name // .id | clean)\t" end'
 }
 
-# Turn the saved choice into one place for this launch: prints "group<TAB>item".
+# Turn the saved choice into one place for this launch: prints
+# "group<TAB>name<TAB>item".
 resolve_location() { # provider
     local prov=$1 loc mode g i pick
     loc="$(location_setting "$prov")"
     [ -n "$loc" ] || die "no VPN location chosen yet (dispvm vpn select, or pick one in the panel)"
     mode="$(jq -r '.mode // empty' <<< "$loc")"; g="$(jq -r '.group // ""' <<< "$loc")"; i="$(jq -r '.item // ""' <<< "$loc")"
+    local name; name="$(jq -r '(if .mode == "item" then .itemName else .groupName end) // "" | gsub("[\\t\\n\\r]"; " ") | .[0:64]' <<< "$loc")"
     case "$mode" in
-        item) printf '%s\t%s\n' "$g" "$i" ;;
-        fastest) printf '%s\t\n' "$g" ;;
+        item) printf '%s\t%s\t%s\n' "$g" "${name:-$i}" "$i" ;;
+        fastest) printf '%s\t%s\t\n' "$g" "${name:-$g}" ;;
         random|group)
             [ "$mode" = random ] && g=""
             pick="$(location_pool "$prov" "$g" | shuf -n1)"
@@ -526,6 +543,174 @@ vpn_add() { # [--json] [--title TEXT] [PATH...]
     echo "Open a window from the Disposable VM panel, or run dispvm launch."
 }
 
+# --- Hyprland: key bindings and borders ----------------------------------------
+#
+# Omarchy has no manifest field for a plugin's key bindings or window rules, so
+# the two options write a marked block into the user's own files, the way the
+# README's manual lines would go:
+#
+#   keys     ~/.config/hypr/bindings.lua   Super+Shift+Enter, Super+Ctrl+Shift+Enter
+#   borders  ~/.config/hypr/hyprland.lua   dofile of hypr/dispvm.lua
+#
+# The block runs from "-- BEGIN jampick.dispvm <option> ..." to
+# "-- END jampick.dispvm <option>", and nothing outside it is touched. Each
+# change backs the file up first (FILE.bak.<epoch>, as Omarchy does), reloads
+# Hyprland, and puts the backup back if Hyprland reports an error it did not
+# report before. Lines the user wrote by hand for the same thing are reported
+# as "hand" and left alone.
+
+HYPR_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
+BLOCK_TAG="jampick.dispvm"
+
+hypr_file() { case "$1" in keys) echo "$HYPR_DIR/bindings.lua" ;; borders) echo "$HYPR_DIR/hyprland.lua" ;; esac; }
+block_begin() { echo "-- BEGIN $BLOCK_TAG $1 (managed by the Disposable VM panel)"; }
+block_end() { echo "-- END $BLOCK_TAG $1"; }
+
+# A path inside the plugin as a Lua expression: relative to $HOME when it is
+# under it, as the README's lines are. Only plain path characters, since the
+# keys line also goes through a shell when Hyprland runs it.
+lua_path() { # path-inside-plugin
+    local p="$HERE/$1" ok='^[A-Za-z0-9._/@+-]+$'
+    [[ "$p" =~ $ok ]] || return 1
+    case "$p" in
+        "$HOME"/*) [[ "$HOME" =~ $ok ]] || return 1; printf 'os.getenv("HOME") .. "%s"' "${p#"$HOME"}" ;;
+        *) printf '"%s"' "$p" ;;
+    esac
+}
+
+block_lines() { # option
+    local bin dofile
+    case "$1" in
+        keys)
+            bin="$(lua_path bin/dispvm)" || return 1
+            block_begin keys
+            echo "-- Super+Shift+Enter is Omarchy's browser key; the normal browser stays on Super+Shift+B."
+            echo "o.rebind(\"SUPER + SHIFT + RETURN\", \"Disposable browser (VM)\", $bin .. \" launch\")"
+            echo 'o.bind("SUPER + CTRL + SHIFT + RETURN", "Disposable VM panel", { panel = "jampick.dispvm" })'
+            block_end keys ;;
+        borders)
+            dofile="$(lua_path hypr/dispvm.lua)" || return 1
+            block_begin borders
+            echo "-- Red borders on disposable windows, purple on Tor Browser. Skipped if the plugin is gone."
+            echo "do"
+            echo "  local f = $dofile"
+            echo "  local h = io.open(f)"
+            echo "  if h then h:close(); dofile(f) end"
+            echo "end"
+            block_end borders ;;
+    esac
+}
+
+# The file without the managed block. A blank line that only separated the
+# block from the end of the file goes with it, so on and off give back the
+# file as it was.
+strip_block() { # option file
+    awk -v b="-- BEGIN $BLOCK_TAG $1 " -v e="-- END $BLOCK_TAG $1" '
+        index($0, b) == 1 { inblock = 1; next }
+        inblock { if (index($0, e) == 1) { inblock = 0; after = 1 } ; next }
+        { if (after && $0 != "") after = 0; lines[++n] = $0 }
+        END {
+            if (after && n > 0 && lines[n] == "") n--
+            for (i = 1; i <= n; i++) print lines[i]
+        }' "$2"
+}
+
+has_block() { grep -q "^-- BEGIN $BLOCK_TAG $1 " "$2" 2>/dev/null; }
+
+# Lines outside the block that already do the same thing, written by hand.
+by_hand() { # option file
+    strip_block "$1" "$2" | sed -E 's/^[[:space:]]+//' | grep -v '^--' | case "$1" in
+        keys) grep -E '(o|hl)\.(re)?bind[[:space:]]*\(' | grep -Eq 'dispvm' ;;
+        borders) grep -Fq 'jampick.dispvm/hypr/dispvm.lua' ;;
+    esac
+}
+
+hypr_state() { # option
+    local f; f="$(hypr_file "$1")"
+    if has_block "$1" "$f"; then echo on
+    elif [ -f "$f" ] && by_hand "$1" "$f"; then echo hand
+    else echo off; fi
+}
+
+# Hyprland's config errors, one per line; nothing when it is not running here.
+hypr_errors() {
+    [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null || return 0
+    hyprctl -j configerrors 2>/dev/null | jq -r '.[]? | strings | select(. != "")' 2>/dev/null | head -c 2000 || true
+}
+hypr_reload() {
+    [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null || return 1
+    hyprctl reload >/dev/null 2>&1 || true
+}
+
+hypr_answer() { # json? ok state changed message [reason]
+    if [ "$1" = true ]; then
+        jq -cn --argjson ok "$2" --arg s "$3" --argjson c "$4" --arg m "$5" --arg r "${6:-}" \
+            '{ok: $ok, state: $s, changed: $c, message: $m} + (if $r != "" then {reason: $r} else {} end)'
+    else
+        echo "$5"
+    fi
+    [ "$2" = true ]
+}
+
+hypr_option() { # option on|off|status [--json]
+    local opt=$1 act=${2:-status} json=false
+    [ "${3:-}" = --json ] && json=true
+    local f; f="$(hypr_file "$opt")"
+    local state; state="$(hypr_state "$opt")"
+    local name="~/.config/hypr/$(basename "$f")"
+    case "$act" in
+        status)
+            if $json; then hypr_answer true true "$state" false ""; else echo "$state"; fi
+            return 0 ;;
+        on|off) ;;
+        *) die "dispvm $opt on|off|status" ;;
+    esac
+    [ -f "$f" ] || { hypr_answer "$json" false "$state" false "There is no $name to add to." no-file; return; }
+    if [ "$state" = hand ]; then
+        hypr_answer "$json" true hand false "$name already has lines for this, written by hand. They are left as they are."
+        return
+    fi
+    local new; new="$(mktemp)"
+    strip_block "$opt" "$f" > "$new"
+    if [ "$act" = on ]; then
+        local block; block="$(block_lines "$opt")" || { rm -f "$new"; hypr_answer "$json" false off false "The plugin's path has characters a Hyprland line cannot carry." bad-path; return; }
+        [ -s "$new" ] && [ -n "$(tail -n1 "$new")" ] && echo >> "$new"
+        printf '%s\n' "$block" >> "$new"
+    fi
+    if cmp -s "$new" "$f"; then
+        rm -f "$new"
+        hypr_answer "$json" true "$act" false "Already $act."
+        return
+    fi
+
+    # Write through a symlink (a dotfiles repo, say) rather than replacing it.
+    local target; target="$(readlink -f "$f")"
+    local stamp; stamp="$(date +%s)"
+    while [ -e "$f.bak.$stamp" ]; do stamp=$((stamp + 1)); done
+    cp -p "$target" "$f.bak.$stamp"
+    local before; before="$(hypr_errors)"
+    local tmp; tmp="$(mktemp "$target.XXXXXX")"
+    cat "$new" > "$tmp"; rm -f "$new"
+    chmod --reference="$target" "$tmp" 2>/dev/null || true
+    mv "$tmp" "$target"
+
+    if ! hypr_reload; then
+        hypr_answer "$json" true "$act" true "Turned $act in $name (backup in $(basename "$f.bak.$stamp")). Hyprland is not running here, so it applies when it next starts."
+        return
+    fi
+    local after fresh
+    after="$(hypr_errors)"
+    fresh="$(grep -vxF -f <(printf '%s\n' "$before") <<< "$after" | grep -v '^$' | head -3 || true)"
+    if [ -n "$fresh" ]; then
+        cat "$f.bak.$stamp" > "$target"
+        hypr_reload || true
+        hypr_answer "$json" false "$(hypr_state "$opt")" false "Hyprland reported an error after the change, so $name was put back as it was: $(tr '\n' ' ' <<< "$fresh" | cut -c1-300)" config-errors
+        return
+    fi
+    hypr_answer "$json" true "$act" true "Turned $act in $name (backup in $(basename "$f.bak.$stamp"))."
+    ping_shell
+}
+
 # --- networks and exits -----------------------------------------------------------
 #
 # All of this runs with the network lock held on fd 9. A container's conmon
@@ -592,7 +777,9 @@ vpn_exit_run() { # name kind dir net ip
 vpn_config() { # provider dir group item
     local prov=$1 dir=$2 out
     if ! out="$(DISPVM_EXIT_DIR="$dir" provider "$prov" select "$3" "$4")"; then
-        echo "$out" >&2; die "$prov could not set up a tunnel to $3${4:+ $4}"
+        echo "$out" >&2
+        local why; why="$(jq -r '(.message // "") | .[0:200]' <<< "$out" 2>/dev/null || true)"
+        die "${L_PROVNAME:-$prov} could not connect to ${L_PLACE:-$3${4:+ $4}}${why:+: $why}"
     fi
     chmod 600 "$dir"/* 2>/dev/null || true
     jq -r '(.label // "") | .[0:128]' <<< "$out" 2>/dev/null || true
@@ -641,10 +828,14 @@ tor_exit_up() { # net prefix [upstream-net upstream-ip upstream-proxy]
 }
 
 # Wait for tor to finish bootstrapping, so the first page does not time out.
+# tor logs "Bootstrapped N% (...)" as it goes; each new number goes to the
+# panel. No control port is needed for that.
 tor_wait() { # seconds
-    local n
+    local n pct last=""
     for ((n = 0; n < $1 * 2; n++)); do
-        podman logs "dispvm-exit-tor-$ID" 2>&1 | grep -q 'Bootstrapped 100%' && return 0
+        pct="$(podman logs "dispvm-exit-tor-$ID" 2>&1 | sed -nE 's/.*Bootstrapped ([0-9]{1,3})%.*/\1/p' | tail -n1)"
+        [ "$pct" = 100 ] && return 0
+        if [ -n "$pct" ] && [ "$pct" != "$last" ]; then stage tor "$pct"; last=$pct; fi
         running "dispvm-exit-tor-$ID" || return 1
         sleep 0.5
     done
@@ -726,10 +917,16 @@ list_vms() {
 stop_vm() {
     local id=$1
     if [ "$id" = all ]; then
-        list_vms | jq -r .id | while read -r v; do stop_vm "$v"; done
+        { list_vms | jq -r .id; starting_json | jq -r '.[].id'; } | sort -u | while read -r v; do stop_vm "$v"; done
         return 0
     fi
     [[ "$id" =~ ^[0-9a-f]{8}$ ]] || die "not a VM id: $id"
+    # One still starting has no VM to remove yet: its launcher stops, and
+    # knows not to report it as a failure.
+    if [ -d "$RUN_DIR/$id" ] && [ ! -e "$RUN_DIR/$id/shown" ] && launcher_alive "$id"; then
+        touch "$RUN_DIR/$id/stopped"
+        kill -TERM "$(cat "$RUN_DIR/$id/pid")" 2>/dev/null || true
+    fi
     # The launcher sees its VM go and takes the networks and exits down.
     podman rm -f -t 2 "dispvm-vm-$id" >/dev/null 2>&1 || true
     ping_shell
@@ -789,15 +986,78 @@ status_json() {
     local prov; prov="$(current_provider)"
     local loc=null; [ -n "$prov" ] && loc="$(location_setting "$prov")" && [ -n "$loc" ] || loc=null
     jq -cn --argjson settings "$(settings_json)" --argjson doctor "$(doctor_json)" \
-        --argjson loc "$loc" --argjson vms "$vms" \
+        --argjson loc "$loc" --argjson vms "$vms" --argjson starting "$(starting_json)" \
         --argjson providers "$(providers_json)" --arg provider "$prov" \
         --arg color "$(theme_color)" --arg scheme "$(theme_scheme)" \
+        --arg keys "$(hypr_state keys)" --arg borders "$(hypr_state borders)" \
         '{settings: $settings, doctor: $doctor, location: (if $loc then $loc + {provider: $provider} else null end), vms: $vms,
-          providers: $providers, provider: $provider, theme: {color: $color, scheme: $scheme}}'
+          starting: $starting, providers: $providers, provider: $provider, theme: {color: $color, scheme: $scheme},
+          desktop: {keys: $keys, borders: $borders}}'
 }
 
 # Podman label values: one line, bounded.
 label_value() { printf '%s' "$1" | tr -d '\000-\037' | cut -c1-128; }
+
+# --- launch progress ------------------------------------------------------------------
+#
+# From the key press until the window maps, a launch says what it is doing in
+# $RUN_DIR/<id>/state, one JSON object that `dispvm status` hands to the panel:
+#   prepare  setting up the window's own network
+#   vpn      connecting to the VPN (provider and place)
+#   tor      tor bootstrapping, with its percentage when tor has logged one
+#   vm       the VM booting and the browser starting in it
+#   window   the browser has connected; its window is about to map
+# The state goes when the window maps (the launcher leaves a "shown" file), or
+# with the run directory when the launch fails or is stopped.
+
+stage() { # stage [percent]
+    [ -n "${DIR:-}" ] && [ -d "$DIR" ] && [ ! -e "$DIR/shown" ] || return 0
+    jq -cn --arg id "$ID" --arg stage "$1" --argjson pct "${2:-null}" --arg engine "$L_ENGINE" --arg net "$L_NET" \
+        --arg num "$L_NUM" --arg provider "$L_PROV" --arg providerName "$L_PROVNAME" --arg place "$L_PLACE" --argjson since "$L_SINCE" \
+        '{id: $id, stage: $stage, percent: $pct, engine: $engine, net: $net, num: $num, provider: $provider,
+          providerName: $providerName, place: $place, since: $since}' > "$DIR/state.tmp" && mv "$DIR/state.tmp" "$DIR/state"
+    echo "stage: $1${2:+ $2%}"
+    ping_shell
+}
+
+# Launches still on their way, newest last.
+starting_json() {
+    local f id
+    for f in "$RUN_DIR"/*/state; do
+        [ -f "$f" ] || continue
+        id="$(basename "$(dirname "$f")")"
+        [[ "$id" =~ ^[0-9a-f]{8}$ ]] && [ ! -e "$RUN_DIR/$id/shown" ] && launcher_alive "$id" || continue
+        head -c 4096 "$f" | jq -c 'select(type == "object")' 2>/dev/null || true
+    done | jq -cs 'sort_by(.since // 0)'
+}
+
+# Under Hyprland, whether a window with this launch's title prefix exists.
+# Elsewhere there is nothing to ask, so a second after the browser connects
+# counts as mapped.
+window_mapped() { # title-prefix
+    if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null; then
+        hyprctl -j clients 2>/dev/null | jq -e --arg p "$1" 'any(.[]?; (.title // "") | startswith($p))' >/dev/null 2>&1
+    else
+        sleep 1
+    fi
+}
+
+# Runs beside the VM: the relay logs "accepting connection" when the browser
+# in the VM opens its display, then the window maps.
+watch_window() { # title-prefix
+    local n
+    for ((n = 0; n < 1200; n++)); do
+        [ -d "$DIR" ] || return 0
+        podman logs "dispvm-bridge-$ID" 2>&1 | grep -q 'accepting connection' && break
+        sleep 0.5
+    done
+    stage window
+    for ((n = 0; n < 60; n++)); do window_mapped "$1" && break; sleep 0.25; done
+    [ -d "$DIR" ] || return 0
+    touch "$DIR/shown"; rm -f "$DIR/state"
+    echo "window shown"
+    ping_shell
+}
 
 launch() {
     local engine vpn=false url=""
@@ -818,9 +1078,12 @@ launch() {
     local net=open
     if [ "$engine" = tor ]; then net=tor; $vpn && net=tor-vpn; elif $vpn; then net=vpn; fi
 
+    # Started from a key or the panel, nobody sees stderr: a failure becomes a
+    # notification, with the reason die() kept.
+    L_NOTIFY=false
     if [ ! -t 1 ]; then
         exec >>"${XDG_RUNTIME_DIR:-/tmp}/dispvm.log" 2>&1
-        trap 'rc=$?; [ $rc -ne 0 ] && notify-send -u critical "Disposable VM" "Failed to start (exit $rc). See $XDG_RUNTIME_DIR/dispvm.log"' ERR
+        L_NOTIFY=true
     fi
     echo "--- $(date -Iseconds) launch engine=$engine net=$net"
 
@@ -837,27 +1100,43 @@ launch() {
     case "$net" in open) tag="" ;; vpn) tag=" VPN" ;; tor) tag=" TOR" ;; tor-vpn) tag=" TOR VPN" ;; esac
     local prefix="[DISP${TITLE_TAG:+ $TITLE_TAG}$tag $num] "
 
-    # Where the VPN goes, decided now: "random" is a new pick every launch.
-    local prov="" kind="" g="" i=""
-    if [ "$net" = vpn ] || [ "$net" = tor-vpn ]; then
-        prov="$(current_provider)"; [ -n "$prov" ] || die "no VPN provider is installed"
-        kind="$(provider_field "$prov" exit)"
-        [[ "$kind" =~ ^(wireguard|openvpn)$ ]] || die "$prov does not say which exit it needs"
-        IFS=$'\t' read -r g i < <(resolve_location "$prov") || die "no VPN location"
-        echo "location: $prov ${g}${i:+ / $i}"
-    fi
-    [ "$engine" = tor ] && { podman image exists "$TB_IMAGE" && podman image exists "$TOR_IMAGE" || die "the Tor images are not built (dispvm build)"; }
-
     mkdir -p "$RUN_DIR"; chmod 700 "$RUN_DIR"
-    DIR="$RUN_DIR/$ID"; mkdir -m 700 "$DIR"; echo $$ > "$DIR/pid"; WP=""
+    DIR="$RUN_DIR/$ID"; mkdir -m 700 "$DIR"; echo $$ > "$DIR/pid"; WP="" WATCH=""
+    L_ENGINE=$engine L_NET=$net L_NUM=$num L_PROV="" L_PROVNAME="" L_PLACE="" L_SINCE="$(date +%s)"
     cleanup() {
+        local rc=$?
+        [ -n "${WATCH:-}" ] && kill "$WATCH" 2>/dev/null || true
         podman rm -f -t 2 "dispvm-vm-$ID" >/dev/null 2>&1 || true
         [ -n "${WP:-}" ] && kill "$WP" 2>/dev/null || true
         ( flock 9; teardown "$ID" ) 9>"$RUN_DIR/net.lock"
+        # Only a launch that never showed its window, and was not stopped on
+        # purpose, failed. Closing the window is not a failure.
+        if [ "$rc" -ne 0 ] && $L_NOTIFY && [ ! -e "$DIR/shown" ] && [ ! -e "$DIR/stopped" ]; then
+            local why; why="$(head -c 300 "$DIR/error" 2>/dev/null | tr -d '\000-\037' || true)"
+            [ -n "$why" ] || why="something went wrong (exit $rc)"
+            echo "failed: $why"
+            notify-send -u critical -a "Disposable VM" "The disposable browser did not start" \
+                "${why^}. More in $XDG_RUNTIME_DIR/dispvm.log" 2>/dev/null || true
+        fi
         rm -rf "$DIR"
         ping_shell
     }
     trap cleanup EXIT
+    # `dispvm stop` on a launch that is still starting sends TERM.
+    trap 'exit 143' TERM INT HUP
+    stage prepare
+
+    # Where the VPN goes, decided now: "random" is a new pick every launch.
+    local prov="" kind="" g="" i="" place=""
+    if [ "$net" = vpn ] || [ "$net" = tor-vpn ]; then
+        prov="$(current_provider)"; [ -n "$prov" ] || die "no VPN provider is installed"
+        kind="$(provider_field "$prov" exit)"
+        [[ "$kind" =~ ^(wireguard|openvpn)$ ]] || die "$prov does not say which exit it needs"
+        IFS=$'\t' read -r g place i < <(resolve_location "$prov") || die "no VPN location could be picked"
+        echo "location: $prov ${g}${i:+ / $i}"
+        L_PROV=$prov L_PROVNAME="$(provider_field "$prov" name)" L_PLACE=$place
+    fi
+    [ "$engine" = tor ] && { podman image exists "$TB_IMAGE" && podman image exists "$TOR_IMAGE" || die "the Tor images are not built (dispvm build)"; }
 
     local p up="" proxy loc=""
     EXIT_NAME="" EXIT_LABEL=""
@@ -869,10 +1148,12 @@ launch() {
         case "$net" in
             open) open_exit_up "$NET$ID" "$p"; echo "dispvm-exit-web" > "$DIR/exitname" ;;
             vpn)
+                stage vpn
                 vpn_exit_up "$prov" "$kind" "$g" "$i" "$NET$ID" "$p.$A_EXIT" "$DIR"
                 echo "$EXIT_NAME" > "$DIR/exitname"; printf '%s\n' "$EXIT_LABEL" > "$DIR/label" ;;
             tor) tor_exit_up "$NET$ID" "$p" ;;
             tor-vpn)
+                stage vpn
                 up="$(net_create "$NET$ID-up" "$ID")"
                 vpn_exit_up "$prov" "$kind" "$g" "$i" "$NET$ID-up" "$up.$A_EXIT" "$DIR"
                 echo "$EXIT_NAME" > "$DIR/exitname"; printf '%s\n' "$EXIT_LABEL" > "$DIR/label"
@@ -886,10 +1167,11 @@ launch() {
         open|vpn) proxy="$p.$A_EXIT:3128" ;;
         tor|tor-vpn)
             proxy="$p.$A_TOR:9050"
-            echo "waiting for tor to connect"
+            stage tor
             tor_wait 120 || die "tor did not connect within two minutes" ;;
     esac
 
+    stage vm
     # Host side of the window channel, on a sandboxed Wayland connection.
     waypipe --no-gpu -s "$DIR/wp.sock" --secctx "dispvm" --title-prefix "$prefix" client &
     WP=$!
@@ -905,7 +1187,8 @@ launch() {
 
     local args=() img=$IMAGE; [ -n "$url" ] && args=("$url")
     [ "$engine" = tor ] && img=$TB_IMAGE
-    ping_shell
+    watch_window "$prefix" &
+    WATCH=$!
     podman run --rm --runtime=krun --name "dispvm-vm-$ID" --hostname "disp-$ID" \
         --label "$LABEL" --label dispvm.role=vm --label "dispvm.net=$net" --label "dispvm.engine=$engine" --label "dispvm.num=$num" \
         --label "dispvm.provider=$prov" --label "dispvm.location=$(label_value "$loc")" --label "dispvm.exitname=$EXIT_NAME" \
@@ -913,7 +1196,11 @@ launch() {
         --network "$NET$ID:ip=$p.$A_VM" --env-host=false --shm-size 1g \
         -e ENGINE="$engine" -e DISPLAY_BRIDGE="$p.$A_BRIDGE:7000" -e PROXY_HOSTPORT="$proxy" \
         -e THEME_COLOR="$(theme_color)" -e COLOR_SCHEME="$(theme_scheme)" \
-        "$img" /bin/bash /start.sh "${args[@]}"
+        "$img" /bin/bash /start.sh "${args[@]}" || {
+        local vrc=$?
+        [ -e "$DIR/shown" ] && exit "$vrc"
+        die "the VM stopped before its window opened (podman exit $vrc)"
+    }
 }
 
 case "${1:-}" in
@@ -935,8 +1222,8 @@ case "${1:-}" in
             locations) provider "$(current_provider)" locations ;;
             select) shift 2; vpn_select "$@" ;;
             # Where the next launch would go, for a look before launching.
-            pick) prov="$(current_provider)"; IFS=$'\t' read -r g i < <(resolve_location "$prov") || exit 1
-                  jq -cn --arg p "$prov" --arg g "$g" --arg i "$i" '{provider: $p, group: $g, item: $i}' ;;
+            pick) prov="$(current_provider)"; IFS=$'\t' read -r g n i < <(resolve_location "$prov") || exit 1
+                  jq -cn --arg p "$prov" --arg g "$g" --arg i "$i" --arg n "$n" '{provider: $p, group: $g, item: $i, name: $n}' ;;
             option) vpn_option "${3:?dispvm vpn option KEY VALUE}" "${4:?dispvm vpn option KEY VALUE}" ;;
             add) shift 2; vpn_add "$@" ;;
             import)
@@ -945,6 +1232,7 @@ case "${1:-}" in
                 DISPVM_CONFIG_DIR="$CONF_DIR" exec "$p" import "$@" ;;
             *) die "dispvm vpn add|providers|status|locations|select|pick|option|import" ;;
         esac ;;
+    keys|borders) hypr_option "$1" "${2:-status}" "${3:-}" ;;
     -h|--help|"") awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0" ;;
     *) die "unknown command $1 (dispvm --help)" ;;
 esac

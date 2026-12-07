@@ -103,8 +103,9 @@ only as new as the image: run `dispvm build` when it says it is out of date.
 
 ## What it does
 
-- Launch from a key (`dispvm launch`), from the bar (right click the icon),
-  or from the panel (left click, then Enter on the first row).
+- Launch from a key (Super+Shift+Enter once "Keys" is on in the panel), from
+  the bar (right click the icon), or from the panel (left click, then Enter on
+  the first row).
 - Browser: Chromium (the default) or Firefox, both from Arch inside the VM,
   or Tor Browser.
 - VPN per window: off means the open exit, on means a tunnel. The provider
@@ -121,7 +122,12 @@ only as new as the image: run `dispvm build` when it says it is out of date.
   has one, NetShield, which defaults to the highest level (malware, ads and
   trackers blocked).
 - Running VMs are listed in the panel with a close button; the bar icon
-  shows how many are up.
+  shows how many are up. A window can take a while to appear (a VPN to
+  connect, Tor to bootstrap, the VM to boot), so a launch shows in the list
+  at once with what it is doing ("Connecting to Proton VPN, Zurich", "Tor
+  45%", "Starting the VM"), and the bar icon pulses until the window is there.
+  If it fails you get one notification saying why; a launch that works sends
+  none.
 - Theme: Chromium takes the current Omarchy theme colour and light or dark
   mode at every launch. Firefox gets light or dark only (it has no policy for a
   colour). Tor Browser gets neither, see below.
@@ -376,28 +382,52 @@ password in the terminal), then builds the images with `dispvm build`. The
 panel's setup row runs the same thing in a terminal. If everything is already
 there it only builds.
 
-Borders: add this line to `~/.config/hypr/hyprland.lua`:
+### Keys and borders
+
+Both are options in the panel, under "Desktop", and both start off:
+
+- Keys: Super+Shift+Enter opens a disposable browser, and Super+Ctrl+Shift+Enter
+  opens the panel. Super+Shift+Enter is Omarchy's own browser key, so this takes
+  it over; the normal browser is still on Super+Shift+B.
+- Coloured borders: red around disposable windows, purple around Tor Browser.
+
+Omarchy has no way for a plugin to declare key bindings or window rules, so
+each option edits your own Hyprland config: Keys adds a block to
+`~/.config/hypr/bindings.lua`, Coloured borders one to
+`~/.config/hypr/hyprland.lua`. The block starts with
+`-- BEGIN jampick.dispvm keys (managed by the Disposable VM panel)` and ends
+with `-- END jampick.dispvm keys` (or `borders`), and nothing outside it is
+touched. Before every change the file is copied to `bindings.lua.bak.<time>`,
+the way Omarchy backs up its own edits. Then Hyprland reloads, and if it
+reports a config error it did not have before, the backup goes back and the
+panel shows the error. Turning the option off removes the block, again after a
+backup. The same from a terminal: `dispvm keys on|off|status`, `dispvm borders
+on|off|status`.
+
+If you would rather edit the files yourself, these are the lines. The panel
+sees them and shows the option as set by hand, and leaves them alone:
 
 ```lua
+-- ~/.config/hypr/bindings.lua
+o.rebind("SUPER + SHIFT + RETURN", "Disposable browser (VM)", os.getenv("HOME") .. "/.config/omarchy/plugins/jampick.dispvm/bin/dispvm launch")
+o.bind("SUPER + CTRL + SHIFT + RETURN", "Disposable VM panel", { panel = "jampick.dispvm" })
+
+-- ~/.config/hypr/hyprland.lua
 dofile(os.getenv("HOME") .. "/.config/omarchy/plugins/jampick.dispvm/hypr/dispvm.lua")
 ```
 
-Key bindings, in `~/.config/hypr/bindings.lua`:
-
-```lua
-o.bind("SUPER + SHIFT + RETURN", "Disposable browser (VM)", os.getenv("HOME") .. "/.config/omarchy/plugins/jampick.dispvm/bin/dispvm launch")
-o.bind("SUPER + CTRL + SHIFT + RETURN", "Disposable VM panel", { panel = "jampick.dispvm" })
-```
-
-Use `o.rebind` if the key is already taken. `dispvm launch` uses whatever the
-panel last set (browser, VPN on or off, location); `--vpn`, `--no-vpn` and
-`-e chromium|firefox|tor` override it for one launch.
+`dispvm launch` uses whatever the panel last set (browser, VPN on or off,
+location); `--vpn`, `--no-vpn` and `-e chromium|firefox|tor` override it for
+one launch.
 
 ## Uninstall
 
-Close the VM windows first, then:
+Close the VM windows first, then turn off Keys and Coloured borders, so the
+blocks come out of your Hyprland config, and remove the rest:
 
 ```bash
+~/.config/omarchy/plugins/jampick.dispvm/bin/dispvm keys off
+~/.config/omarchy/plugins/jampick.dispvm/bin/dispvm borders off
 omarchy plugin disable jampick.dispvm
 podman rm -f $(podman ps -aq --filter label=org.omarchy.plugin=jampick.dispvm)
 podman network rm $(podman network ls -q --filter label=org.omarchy.plugin=jampick.dispvm)
@@ -406,9 +436,11 @@ podman rmi localhost/dispvm-browser localhost/dispvm-tor-browser localhost/dispv
 rm -rf ~/.config/dispvm ~/.config/omarchy/plugins/jampick.dispvm
 ```
 
-Then remove the binding and the `dofile` line if you added them. `dispvm
-setup` installed podman, krun and waypipe as normal packages; remove them with
-pacman if nothing else uses them.
+If you forget, the borders block skips itself once the plugin is gone, and
+the keys block only binds a key that no longer does anything; delete the
+marked lines whenever you like. Lines you added by hand are yours to remove.
+`dispvm setup` installed podman, krun and waypipe as normal packages; remove
+them with pacman if nothing else uses them.
 
 ## Panel keys
 
@@ -432,11 +464,15 @@ dispvm vpn providers [--fresh] | status | locations | pick
 dispvm vpn select --random | GROUP --random | GROUP | GROUP ITEM
 dispvm vpn add [PATH...]
 dispvm vpn option KEY VALUE | import [ARGS]
+dispvm keys on|off|status [--json]
+dispvm borders on|off|status [--json]
 ```
 
 `dispvm vpn pick` prints where the next launch would go. Settings live in
 `~/.config/dispvm/settings.json`. Started without a terminal, the launcher logs
-to `$XDG_RUNTIME_DIR/dispvm.log` and shows a notification if it fails.
+to `$XDG_RUNTIME_DIR/dispvm.log`, one line per stage, and shows a notification
+with the reason if it fails. `dispvm status` has the launches still starting
+under `starting`, with their stage.
 
 ## Nothing unbounded reaches the shell
 

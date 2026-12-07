@@ -108,6 +108,11 @@ Panel {
     // is one step from a ready launch row.
     r.push({ kind: "addOwn" })
     if (svc.lastError !== "") r.push({ kind: "error", text: reasonText(svc.lastError, svc.lastErrorMessage) })
+    // Key bindings and borders live in the user's Hyprland config, so they are
+    // options here rather than lines to paste from the README.
+    r.push({ kind: "header", text: strings.t("section.desktop") })
+    r.push({ kind: "desktop", option: "keys" })
+    r.push({ kind: "desktop", option: "borders" })
     if (svc.vms.length > 0) {
       r.push({ kind: "header", text: strings.t("section.running") })
       for (var i = 0; i < svc.vms.length; i++) r.push({ kind: "vm", vm: svc.vms[i] })
@@ -239,6 +244,7 @@ Panel {
     case "randomGroup": choose("group", row.group, null); break
     case "fastest": choose("fastest", row.group, null); break
     case "item": choose("item", row.group, row.item); break
+    case "desktop": svc.toggleDesktop(row.option); break
     case "addConfig": svc.importForProvider(); break
     case "addOwn": addOwnVpn(); break
     }
@@ -250,7 +256,7 @@ Panel {
 
   // What a row shows. Glyphs are Material Design icons from the Nerd Font.
   function view(row) {
-    var v = { glyph: "", label: "", detail: "", value: "", toggle: false, checked: false, action: "", tone: "normal" }
+    var v = { glyph: "", label: "", detail: "", value: "", toggle: false, checked: false, busy: false, action: "", tone: "normal" }
     switch (row.kind) {
     case "header": v.label = row.text; break
     case "note": v.label = row.text; v.tone = "dim"; break
@@ -278,6 +284,7 @@ Panel {
       v.detail = strings.t(torOn ? (vpnOn ? "option.vpn.tor.on" : "option.vpn.tor.off") : (vpnOn ? "option.vpn.on" : "option.vpn.off"))
       v.toggle = true
       v.checked = vpnOn
+      v.busy = svc.settingBusy
       break
     case "provider":
       v.glyph = "\u{F0582}"
@@ -299,9 +306,29 @@ Panel {
       v.detail = svc.location ? strings.t("option.location.detail") : ""
       v.tone = svc.location ? "normal" : "urgent"
       break
+    case "desktop":
+      var dstate = st.desktop[row.option]
+      v.glyph = row.option === "keys" ? "\u{F030C}" : "\u{F00CE}"
+      v.label = strings.t("desktop." + row.option)
+      v.detail = dstate === "hand" ? strings.t("desktop." + row.option + ".hand") : strings.t("desktop." + row.option + ".detail")
+      v.toggle = true
+      v.checked = dstate !== "off"
+      v.busy = svc.desktopBusy
+      break
     case "vm":
       v.glyph = engineGlyph(row.vm.engine)
       v.label = (row.vm.num ? row.vm.num + " · " : "") + strings.t("engine." + row.vm.engine) + " · " + strings.t("net." + row.vm.net)
+      // Still starting: what it is doing, in place of where it went and its age.
+      var stage = Model.stageText(row.vm)
+      if (stage) {
+        var stext = strings.t(stage.key)
+        for (var sa = 0; sa < stage.args.length; sa++)
+          stext = stext.arg(typeof stage.args[sa] === "number" ? Commons.I18n.formatNumber(stage.args[sa]) : stage.args[sa])
+        v.detail = stext
+        v.value = strings.t("vm.starting")
+        v.action = "\u{F0156}"
+        break
+      }
       // Where it really went: "random" is a new place every launch.
       v.detail = row.vm.location
       if (row.vm.sharedWith > 0) v.detail += (v.detail !== "" ? " · " : "") + strings.tn("vm.shared", row.vm.sharedWith).arg(Commons.I18n.formatNumber(row.vm.sharedWith))
@@ -383,6 +410,15 @@ Panel {
     onTriggered: root.now = Date.now()
   }
 
+  property bool pulse: false
+  Timer {
+    interval: 600
+    repeat: true
+    running: svc.startingCount > 0 && !Style.reduceMotion
+    onTriggered: root.pulse = !root.pulse
+    onRunningChanged: if (!running) root.pulse = false
+  }
+
   ShellIpc {
     target: root.ipcTarget
     function open(): void { root.open() }
@@ -392,7 +428,7 @@ Panel {
     function toggle(): void { root.toggle() }
     function launch(): string { root.launchNow(); return "ok" }
     function refresh(): string { svc.refresh(); return "ok" }
-    function status(): string { return String(svc.vms.length) + " running" }
+    function status(): string { return String(svc.vms.length) + " running, " + String(svc.startingCount) + " starting" }
   }
 
   BarIconButton {
@@ -401,7 +437,11 @@ Panel {
     bar: root.bar
     text: "\u{F05F9}"
     labelText: svc.vms.length > 0 && !vertical ? Commons.I18n.formatNumber(svc.vms.length) : ""
-    tooltipText: svc.vms.length > 0 ? strings.tn("tooltip.running", svc.vms.length).arg(Commons.I18n.formatNumber(svc.vms.length)) : strings.t("tooltip")
+    tooltipText: svc.startingCount > 0 ? strings.tn("tooltip.starting", svc.startingCount).arg(Commons.I18n.formatNumber(svc.startingCount))
+      : svc.vms.length > 0 ? strings.tn("tooltip.running", svc.vms.length).arg(Commons.I18n.formatNumber(svc.vms.length)) : strings.t("tooltip")
+    // While a VM starts the mark breathes, through the button's own dimmed
+    // state and its fade. With reduced motion it stays dimmed instead.
+    dimmed: svc.startingCount > 0 && (Style.reduceMotion || root.pulse)
     onPressed: function(b) {
       if (b === Qt.RightButton) root.launchNow()
       else if (b === Qt.MiddleButton) svc.refresh()
@@ -649,7 +689,7 @@ Panel {
         ToggleSwitch {
           visible: rowItem.v.toggle
           checked: rowItem.v.checked
-          busy: svc.settingBusy
+          busy: rowItem.v.busy
           interactive: false
           foreground: root.foreground
           Layout.alignment: Qt.AlignVCenter
