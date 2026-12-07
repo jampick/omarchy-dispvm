@@ -7,7 +7,7 @@ run="$here/bin/dispvm-run"; dispvm="$here/bin/dispvm"; wg="$here/providers/wireg
 fail=0
 eq() { if [ "$2" = "$3" ]; then echo "ok   $1 = $2"; else echo "FAIL $1"; echo "  got  $2"; echo "  want $3"; fail=$((fail + 1)); fi; }
 
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d); trap '[ -n "${KEEP_TMP:-}" ] || rm -rf "$tmp"' EXIT
 # Never the real desktop: without these, a test of the file picker could open
 # one on the screen of whoever runs the tests.
 unset WAYLAND_DISPLAY DISPLAY
@@ -80,7 +80,8 @@ eq 'light.mode means light' "$("$dispvm" theme | jq -r .scheme)" light
 # --- launcher input checks (fail before touching podman) ---
 "$dispvm" launch -e lynx </dev/null >/dev/null 2>&1; eq 'launch refuses a bad engine' "$?" 1
 eq 'and says so in a notification' "$(grep -c 'engine must be chromium, firefox or tor' "$tmp/notify.log")" 1
-"$dispvm" launch 'file:///etc/passwd' 2>/dev/null; eq 'launch refuses a non-web URL' "$?" 1
+"$dispvm" launch 'ftp://example.org/x' 2>/dev/null; eq 'launch refuses a non-web URL' "$?" 1
+"$dispvm" launch 'file:///etc' 2>/dev/null; eq 'launch refuses a folder' "$?" 1
 "$dispvm" stop '../x' 2>/dev/null; eq 'stop refuses a bad id' "$?" 1
 
 # --- WireGuard file provider ---
@@ -416,9 +417,10 @@ eq 'with nothing to go back to, Chromium' "$("$tmp/bin/xdg-settings" get default
 # The launcher a link reaches: the first http(s) URL, flags dropped, --help silent.
 printf '#!/bin/sh\necho "$*"\n' > "$tmp/fakedispvm"; chmod +x "$tmp/fakedispvm"
 mkdir -p "$tmp/dbb"; cp "$here/bin/dispvm-browser" "$tmp/dbb/"; cp "$tmp/fakedispvm" "$tmp/dbb/dispvm"
-eq 'a link opens in a new VM' "$("$tmp/dbb/dispvm-browser" --incognito https://example.org/a 'https://example.org/b')" 'launch https://example.org/a'
+eq 'a link opens in a new VM' "$("$tmp/dbb/dispvm-browser" --incognito https://example.org/a 'https://example.org/b')" 'launch -- https://example.org/a'
 eq 'no link, a blank one' "$("$tmp/dbb/dispvm-browser" --new-window)" launch
-eq 'not a web link, a blank one' "$("$tmp/dbb/dispvm-browser" file:///etc/passwd)" launch
+eq 'a file goes to launch, which checks it' "$("$tmp/dbb/dispvm-browser" '/x/my page.html')" 'launch -- /x/my page.html'
+eq 'a file:// link too' "$("$tmp/dbb/dispvm-browser" --new-window file:///x/a%20b.html)" 'launch -- file:///x/a%20b.html' 
 eq '--help starts nothing' "$("$tmp/dbb/dispvm-browser" --help)" ''
 rm -f "$tmp/bin/xdg-settings"
 
@@ -454,7 +456,14 @@ case "\$1 \$2" in
       # Like podman, die of the broken pipe rather than carry on.
       [ -f "$lt/vm" ] && { head -c 300000 /dev/zero | tr '\\0' 'x' | fold -w 100 || exit 141; }
       exit 0 ;;
-  "run --rm") [ -f "$lt/vm-fails" ] && exit 125; touch "$lt/vm"; sleep 4; rm -f "$lt/vm" ;;
+  "run --rm")
+      [ -f "$lt/vm-fails" ] && exit 125
+      # A local file: what the VM would see at /page, and the URL it opens.
+      for a in "\$@"; do case "\$a" in *:/page:ro)
+          src="\${a%:/page:ro}"; echo "\$src" > "$lt/page.src"; stat -c %a "\$(dirname "\$src")" > "$lt/page.mode"
+          (cd "\$src" && find . -mindepth 1 -printf '%m %y %P\\n' | LC_ALL=C sort) > "$lt/page.files"
+          printf '%s\\n' "\${@: -1}" > "$lt/page.url" ;; esac; done
+      touch "$lt/vm"; sleep "\$(cat "$lt/vm-secs" 2>/dev/null || echo 4)"; rm -f "$lt/vm" ;;
   *) exit 0 ;;
 esac
 EOF2
@@ -528,6 +537,60 @@ eq 'a VM that does not start is reported too' "$(grep -c 'did not start' "$lt/no
 eq 'saying so' "$(grep -c 'The VM stopped before its window opened' "$lt/notify.log")" 1
 rm -f "$lt/vm-fails"
 eq 'the log says what happened at each stage' "$(grep -c '^stage: ' "$XDG_RUNTIME_DIR/dispvm.log" | awk '$1 > 10 { print "yes" }')" yes
+
+# --- a local file opens as a copy ---
+# The page, what it loads from its own folder, and nothing else: no sibling
+# files, no symlinks, nothing reached by ../, and a cap on the size.
+pg="$tmp/pages"; mkdir -p "$pg/outside" "$pg/site dir/img" "$pg/site dir/css"
+echo 'top secret' > "$pg/outside/secret.txt"
+echo 'sibling secret' > "$pg/site dir/secret.txt"
+printf 'PNG' > "$pg/site dir/img/bg one.png"
+printf 'body{}' > "$pg/site dir/css/a.css"
+printf 'font' > "$pg/site dir/font.woff2"
+ln -s "$pg/outside/secret.txt" "$pg/site dir/img/link.png"
+ln -s "$pg/outside" "$pg/site dir/linkdir"
+cat > "$pg/site dir/my page.html" <<'EOF2'
+<html><head><link rel="stylesheet" href="css/a.css?v=2">
+<style>@font-face { src: url('font.woff2') } body { background: url(img/bg%20one.png) }</style></head>
+<body><img src="img/bg one.png"><img src='img/link.png'><img src=linkdir/secret.txt>
+<a href="../outside/secret.txt">up</a><a href="#top">top</a><a href="https://example.org/">web</a>
+<img src="data:image/png;base64,AAAA"><img src="/etc/passwd"><img src="missing.png"><img src="img">
+<img src="img/../../outside/secret.txt"></body></html>
+EOF2
+echo 1 > "$lt/vm-secs"; : > "$lt/notify.log"; rm -f "$lt"/page.*
+lrun set engine chromium; lrun set vpn false
+lrun launch "$pg/site dir/my page.html" </dev/null >/dev/null 2>&1; rc=$?
+eq 'a local file launches' "$rc" 0
+eq 'the VM opens the copy' "$(cat "$lt/page.url" 2>/dev/null)" 'file:///page/my%20page.html'
+eq 'copied: the page and what it loads, files 644 and folders 755' "$(tr '\n' ',' < "$lt/page.files" 2>/dev/null)" \
+    '644 f css/a.css,644 f font.woff2,644 f img/bg one.png,644 f my page.html,755 d css,755 d img,'
+eq 'not copied: the sibling secret, symlinks, ../ and the rest' "$(grep -c 'secret\|link' "$lt/page.files")" 0
+eq 'the copy sits in a folder only its owner can open' "$(cat "$lt/page.mode" 2>/dev/null)" 700
+eq 'and goes when the window closes' "$([ -e "$(cat "$lt/page.src")" ] && echo left || echo gone)" gone
+eq 'the log says what was skipped' "$(grep -c '^page: skipped' "$XDG_RUNTIME_DIR/dispvm.log")" 5
+eq 'and nothing is notified' "$(cat "$lt/notify.log")" ''
+rm -f "$lt"/page.*
+lrun launch "file://$(printf %s "$pg/site dir/my page.html" | sed 's/ /%20/g')" </dev/null >/dev/null 2>&1
+eq 'a file:// URL with %20 works the same' "$(cat "$lt/page.url" 2>/dev/null)/$(grep -c . "$lt/page.files")" 'file:///page/my%20page.html/6'
+rm -f "$lt"/page.*
+lrun launch "file://localhost$pg/site%20dir/my%20page.html#frag" </dev/null >/dev/null 2>&1
+eq 'file://localhost, a fragment dropped' "$(cat "$lt/page.url" 2>/dev/null)" 'file:///page/my%20page.html'
+# Over the cap: the page goes in, the big file does not, and that is said.
+rm -f "$lt"/page.*; mkdir -p "$pg/big"; head -c 2000 /dev/zero > "$pg/big/large.bin"; printf 'x' > "$pg/big/small.png"
+printf '<img src="large.bin"><img src="small.png">' > "$pg/big/index.htm"
+DISPVM_PAGE_MAX_BYTES=1000 lrun launch "$pg/big/index.htm" </dev/null >/dev/null 2>&1
+eq 'over the size cap: left out' "$(cut -d' ' -f3 "$lt/page.files" | tr '\n' ,)" 'index.htm,small.png,'
+eq 'and the notification says so' "$(grep -c 'Part of the page was left out' "$lt/notify.log")" 1
+: > "$lt/notify.log"; rm -f "$lt"/page.*
+for f in "$pg/nothing.html" "$pg/site dir" /dev/null; do
+    lrun launch "$f" </dev/null >/dev/null 2>&1; rc=$?
+    eq "refused: $f" "$rc/$([ -e "$lt/page.url" ] && echo started || echo no-vm)" '1/no-vm'
+done
+eq 'each with a notification saying why' "$(grep -c 'no file\|is not a file' "$lt/notify.log")" 3
+eq 'and no copy left behind' "$(ls "$XDG_RUNTIME_DIR/dispvm" | grep -c '^[0-9a-f]\{8\}$')" 0
+DISPVM_PAGE_MAX_BYTES=10 lrun launch "$pg/big/index.htm" </dev/null >/dev/null 2>&1
+eq 'a page over the cap by itself is refused' "$?/$(grep -c 'bigger than' "$lt/notify.log")" 1/1
+rm -f "$lt/vm-secs"
 
 # --- setup: installs only what is missing, through sudo, in a terminal ---
 # A PATH with just what dispvm needs, plus fakes: podman (logs builds),

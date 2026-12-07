@@ -399,6 +399,16 @@ These are options in the panel, under "Desktop", and all start off:
   Chrome or Chromium, so they keep opening outside the VM. Each link is a new
   VM, so it takes a few seconds, and nothing you log in to stays logged in.
 
+  Local HTML files open in a disposable browser too (Astro Arc's full record,
+  say, or a page you double-click in the file manager). The VM can't see your
+  files, so it gets a read-only copy at `/page`: the file, plus whatever it
+  loads by a relative `src`, `href` or `url(...)` from inside its own folder.
+  Nothing else in that folder goes in, so opening `~/Downloads/x.html` doesn't
+  hand the VM the rest of `~/Downloads`. Symlinks aren't followed, `../` links
+  out of the folder stay broken, and the copy stops at 64 MB or 256 files (the
+  log at `$XDG_RUNTIME_DIR/dispvm.log` lists what was left out). It goes away
+  with the window. `dispvm launch PATH` does the same from a terminal.
+
 Omarchy has no way for a plugin to declare key bindings or window rules, so
 each option edits your own Hyprland config: Keys adds a block to
 `~/.config/hypr/bindings.lua`, Coloured borders one to
@@ -466,7 +476,7 @@ click refreshes.
 ## Command line
 
 ```
-dispvm launch [--vpn|--no-vpn] [-e chromium|firefox|tor] [URL]
+dispvm launch [--vpn|--no-vpn] [-e chromium|firefox|tor] [URL|FILE]
 dispvm list | stop ID|all | status | doctor | theme | gc
 dispvm setup | build
 dispvm settings | set engine|vpn|provider|ramMib|cpus VALUE
@@ -498,7 +508,7 @@ text, so a server name shaped like markup stays text.
 
 ```bash
 node test/model.test.js     # parsing and bounds, with real Proton output in test/fixtures
-bash test/run.test.sh       # output cap, settings, locations, setup, providers, vpn add, keys, borders, default browser, launch stages
+bash test/run.test.sh       # output cap, settings, locations, setup, providers, vpn add, keys, borders, default browser, launch stages, local files
 ```
 
 `run.test.sh` puts a fake `podman` first on `PATH`, so it can never touch real

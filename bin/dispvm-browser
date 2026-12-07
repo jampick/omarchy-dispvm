@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # The disposable browser as the desktop's default browser. With the option on
 # (dispvm default-browser on), Omarchy's omarchy-launch-browser runs this for
-# every link and for Super+Shift+B. It takes the first http(s) URL it is given
-# and opens it in a new disposable VM. Flags a browser would get (--incognito,
-# --new-window) mean nothing here and are dropped. --help prints nothing,
-# because omarchy-launch-browser probes it to pick a private-window flag.
+# every link and for Super+Shift+B, and xdg-open runs it for local HTML files.
+# It takes the first link or file it is given and opens it in a new disposable
+# VM; dispvm launch decides whether it can be opened, and says so if not.
+# Flags a browser would get (--incognito, --new-window) mean nothing here and
+# are dropped. --help prints nothing, because omarchy-launch-browser probes it
+# to pick a private-window flag.
 url=""
 for a in "$@"; do
     case "$a" in
         -h|--help) exit 0 ;;
-        http://*|https://*) [ -n "$url" ] || url=$a ;;
+        -*) ;;
+        *) [ -n "$url" ] || url=$a ;;
     esac
 done
-exec "$(dirname "$(readlink -f "$0")")/dispvm" launch ${url:+"$url"}
+args=(launch); [ -n "$url" ] && args+=(-- "$url")
+exec "$(dirname "$(readlink -f "$0")")/dispvm" "${args[@]}"

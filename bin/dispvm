@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # dispvm: a browser in a throwaway micro VM, shown as a normal window.
 #
-#   dispvm launch [--vpn|--no-vpn] [-e chromium|firefox|tor] [URL]
-#                       start one; nothing it does survives the window closing
+#   dispvm launch [--vpn|--no-vpn] [-e chromium|firefox|tor] [URL|FILE]
+#                       start one; nothing it does survives the window closing.
+#                       A local file (path or file:// URL) goes in as a copy
 #   dispvm list         running VMs, one JSON object per line
 #   dispvm stop ID|all  close a VM (or all of them)
 #   dispvm status       one JSON object for the bar panel
@@ -69,7 +70,7 @@ MAX_LOAD=90
 TITLE_TAG="${DISPVM_TITLE_TAG:-}"
 
 # Set by a launch; never taken from the environment, since die() writes there.
-DIR="" ID="" DIE_MSG=""
+DIR="" ID="" DIE_MSG="" PAGE=""
 
 # A launch keeps the first reason it failed for, for the notification; a die
 # in a subshell is often followed by a vaguer one in its caller.
@@ -1143,6 +1144,98 @@ watch_window() { # title-prefix
     ping_shell
 }
 
+# --- local files ------------------------------------------------------------------------
+#
+# A link to a file on this machine (Astro Arc's full record, an HTML file from
+# the file manager) opens too. The VM cannot see the host's files, so it gets
+# a copy: the file, plus what the file loads by a relative src, href, poster
+# or url(...) from inside its own folder. Nothing else from that folder goes
+# in, no symlinks are followed, nothing outside the folder is copied, and the
+# copy is capped. The copy lives in the launch's run dir (mode 700), is
+# mounted read-only at /page in the VM, and goes with the run dir.
+
+PAGE_MAX_BYTES=$((64 * 1024 * 1024)) PAGE_MAX_FILES=256 PAGE_MOUNT=/page
+# The tests set a small cap.
+[[ "${DISPVM_PAGE_MAX_BYTES:-}" =~ ^[0-9]{1,12}$ ]] && PAGE_MAX_BYTES=$DISPVM_PAGE_MAX_BYTES
+page_cap() { [ "$PAGE_MAX_BYTES" -ge 1048576 ] && echo "$((PAGE_MAX_BYTES / 1048576)) MB" || echo "$PAGE_MAX_BYTES bytes"; }
+
+# Percent-decoding for file:// URLs and references. NUL and backslashes are
+# refused rather than decoded.
+pct_decode() {
+    case "$1" in *%00*|*\\*) return 1 ;; esac
+    printf '%b' "${1//%/\\x}"
+}
+
+# A launch argument that is not a web link: a path or a file:// URL. Sets
+# PAGE to the file's real path, or dies saying why it cannot be opened. Not in
+# a subshell, so the reason reaches the notification.
+local_file() { # arg
+    local a=$1 p
+    case "$a" in
+        file://localhost/*|file:///*)
+            a="${a#file://}"; a="${a#localhost}"; a="${a%%#*}"; a="${a%%\?*}"
+            p="$(pct_decode "$a")" || die "cannot read the file name in $1" ;;
+        file://*) die "only files on this machine can be opened ($a)" ;;
+        *://*) die "can only open http://, https:// or a file on this machine ($a)" ;;
+        *) p=$a ;;
+    esac
+    [ -e "$p" ] || die "there is no file $p"
+    p="$(realpath -e -- "$p")" || die "there is no file $p"
+    [ -f "$p" ] || die "$p is not a file"
+    [ -r "$p" ] || die "$p cannot be read"
+    [ "$(stat -c %s -- "$p")" -le "$PAGE_MAX_BYTES" ] || die "$p is bigger than $(page_cap)"
+    PAGE=$p
+}
+
+# The relative references in a page, one per line, undecoded.
+page_refs() { # file
+    grep -aoiE "(src|href|poster)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|'[^']*'|[^[:space:]>\"']+)|url\\([[:space:]]*(\"[^\"]*\"|'[^']*'|[^)\"'[:space:]]*)" -- "$1" 2>/dev/null \
+        | sed -E "s/^[A-Za-z]+[[:space:]]*=[[:space:]]*//; s/^url\\([[:space:]]*//I; s/^[\"']//; s/[\"']\$//" \
+        | head -n 2000 | awk '!seen[$0]++' || true
+}
+
+# Copies the page and what it loads into dest. Logs what it skips and why;
+# notifies when a cap stopped it.
+copy_page() { # real-file dest
+    local file=$1 dest=$2 base name ref rel logical real size total files capped=""
+    base="$(dirname -- "$file")"; name="$(basename -- "$file")"
+    install -d -m 755 -- "$dest"
+    cp -P -- "$file" "$dest/$name"; chmod 644 -- "$dest/$name"
+    total="$(stat -c %s -- "$file")"; files=1
+    case "${name,,}" in *.html|*.htm|*.xhtml|*.svg) ;; *) return 0 ;; esac
+    while IFS= read -r ref; do
+        rel="${ref%%#*}"; rel="${rel%%\?*}"; rel="${rel//&amp;/&}"
+        # Not a relative link: web links, data:, javascript:, #anchors, /absolute.
+        [ -n "$rel" ] || continue
+        [[ "$rel" =~ ^[A-Za-z][A-Za-z0-9+.-]*: || "$rel" == /* ]] && continue
+        rel="$(pct_decode "$rel")" || { echo "page: skipped $ref (cannot decode)"; continue; }
+        logical="$(realpath -m -s -- "$base/$rel")"
+        case "$logical" in "$base"/*) ;; *) echo "page: skipped $ref (outside the page's folder)"; continue ;; esac
+        rel="${logical#"$base"/}"
+        [ "$logical" = "$file" ] || [ -e "$dest/$rel" ] && continue
+        [ -e "$logical" ] || [ -L "$logical" ] || { echo "page: skipped $ref (no such file)"; continue; }
+        # Any symlink on the way changes the real path; those are not followed.
+        real="$(realpath -e -- "$logical" 2>/dev/null)" || real=""
+        [ "$real" = "$logical" ] || { echo "page: skipped $ref (a symlink)"; continue; }
+        [ -f "$real" ] || { echo "page: skipped $ref (not a file)"; continue; }
+        [ -r "$real" ] || { echo "page: skipped $ref (cannot be read)"; continue; }
+        size="$(stat -c %s -- "$real")"
+        if [ "$files" -ge "$PAGE_MAX_FILES" ]; then echo "page: skipped $ref (more than $PAGE_MAX_FILES files)"; capped=1; continue; fi
+        if [ $((total + size)) -gt "$PAGE_MAX_BYTES" ]; then echo "page: skipped $ref (over $(page_cap))"; capped=1; continue; fi
+        install -d -m 755 -- "$dest/$(dirname -- "$rel")"
+        cp -P -- "$real" "$dest/$rel"
+        # Swapped for a link between the check and the copy: not copied.
+        if [ -L "$dest/$rel" ] || [ ! -f "$dest/$rel" ]; then rm -f -- "$dest/$rel"; echo "page: skipped $ref (changed while copying)"; continue; fi
+        chmod 644 -- "$dest/$rel"
+        total=$((total + size)); files=$((files + 1))
+    done < <(page_refs "$file")
+    echo "page: copied $files file(s), $total bytes"
+    if [ -n "$capped" ] && $L_NOTIFY; then
+        notify-send -a "Disposable VM" "Part of the page was left out" \
+            "$name loads more than $PAGE_MAX_FILES files or $(page_cap); the rest was not copied into the VM. More in ${XDG_RUNTIME_DIR:-/tmp}/dispvm.log" 2>/dev/null || true
+    fi
+}
+
 early_fail() { # rc
     [ "$1" -ne 0 ] || return 0
     notify-send -u critical -a "Disposable VM" "The disposable browser did not start" \
@@ -1150,7 +1243,7 @@ early_fail() { # rc
 }
 
 launch() {
-    local engine vpn=false url=""
+    local engine vpn=false url="" page=""
     # Started from a key or the panel, nobody sees stderr: a failure becomes a
     # notification, with the reason die() kept.
     L_NOTIFY=false
@@ -1171,13 +1264,17 @@ launch() {
         *) url="$1"; shift ;;
     esac; done
     [[ "$engine" =~ ^(chromium|firefox|tor)$ ]] || die "engine must be chromium, firefox or tor"
-    if [ -n "$url" ]; then [[ "$url" =~ ^https?://[^[:space:]]+$ ]] || die "URL must start with http:// or https://"; fi
+    # A web link goes to the VM as it is; anything else must be a local file.
+    if [ -n "$url" ] && [[ ! "$url" =~ ^https?://[^[:space:]]+$ ]]; then
+        [[ "$url" =~ ^https?:// ]] && die "URL must start with http:// or https:// and have no spaces"
+        local_file "$url"; page=$PAGE
+    fi
     # Tor Browser goes through its own tor; with the VPN on, tor reaches the
     # Tor network through the VPN.
     local net=open
     if [ "$engine" = tor ]; then net=tor; $vpn && net=tor-vpn; elif $vpn; then net=vpn; fi
 
-    echo "--- $(date -Iseconds) launch engine=$engine net=$net"
+    echo "--- $(date -Iseconds) launch engine=$engine net=$net${page:+ page}"
 
     # Globals, not locals: the EXIT trap that cleans up runs after launch returns.
     ID="$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -1219,6 +1316,16 @@ launch() {
     # `dispvm stop` on a launch that is still starting sends TERM.
     trap 'exit 143' TERM INT HUP
     stage prepare
+
+    # A local file: copied in before anything else, so a file that cannot be
+    # copied fails the launch before a network or exit is set up for it.
+    local mount=()
+    if [ -n "$page" ]; then
+        mkdir -m 700 "$DIR/page"
+        copy_page "$page" "$DIR/page/root" || die "could not copy $(basename -- "$page") for the VM"
+        mount=(-v "$DIR/page/root:$PAGE_MOUNT:ro")
+        url="file://$PAGE_MOUNT/$(jq -rn --arg n "$(basename -- "$page")" '$n | @uri')"
+    fi
 
     # Where the VPN goes, decided now: "random" is a new pick every launch.
     local prov="" kind="" g="" i="" place=""
@@ -1287,7 +1394,7 @@ launch() {
         --label "$LABEL" --label dispvm.role=vm --label "dispvm.net=$net" --label "dispvm.engine=$engine" --label "dispvm.num=$num" \
         --label "dispvm.provider=$prov" --label "dispvm.location=$(label_value "$loc")" --label "dispvm.exitname=$EXIT_NAME" \
         --annotation "krun.ram_mib=$(setting ramMib)" --annotation "krun.cpus=$(setting cpus)" \
-        --network "$NET$ID:ip=$p.$A_VM" --env-host=false --shm-size 1g \
+        --network "$NET$ID:ip=$p.$A_VM" --env-host=false --shm-size 1g "${mount[@]}" \
         -e ENGINE="$engine" -e DISPLAY_BRIDGE="$p.$A_BRIDGE:7000" -e PROXY_HOSTPORT="$proxy" \
         -e THEME_COLOR="$(theme_color)" -e COLOR_SCHEME="$(theme_scheme)" \
         "$img" /bin/bash /start.sh "${args[@]}" || {
