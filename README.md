@@ -36,7 +36,7 @@ inside the guest, so nothing reaches disk.
 **The window.** waypipe carries the browser's Wayland window out of the VM. The
 host side connects with `--secctx`, so Hyprland treats it as sandboxed and hides
 screen capture, clipboard managers and the virtual keyboard from it. It also
-adds the `[DISP] ` or `[DISP VPN] ` title prefix on the host, where the page
+adds the `[DISP 1234] ` or `[DISP VPN 1234] ` title prefix on the host, where the page
 cannot take it off, and `hypr/dispvm.lua` colours the border from that prefix. A
 small socat relay container bridges the VM's network to the waypipe socket and
 only accepts the VM's own address.
