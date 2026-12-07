@@ -2,6 +2,7 @@
 *.conf
 !image/vpn/wireproxy.conf
 !image/proxy/squid.conf
+!image/openvpn/tinyproxy.conf
 credentials.json
 /var/
 *.log
