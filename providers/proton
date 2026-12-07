@@ -1,0 +1,271 @@
+#!/usr/bin/python3 -I
+"""Proton VPN provider for the Disposable VM plugin.
+
+    proton info                     what this provider is, as JSON
+    proton status                   signed in or not, as JSON
+    proton locations                countries and cities the account can use
+    proton select COUNTRY [CITY]    write a WireGuard config to $DISPVM_WG_OUT
+    proton refresh                  renew the certificate if it runs out soon
+
+It works only through Proton's own installed library (python-proton-vpn-api-core
+and python-proton-core) and the session the Proton VPN CLI already holds in the
+keyring. It never sees a password, and it does not touch the machine's own
+Proton connection, kill switch or NetworkManager.
+
+The VM's tunnel gets its own key: a fresh Ed25519 key pair, generated here,
+whose public half Proton signs with a certificate through the same library
+call the CLI uses for itself (VPNSessionFetcher.fetch_certificate). The
+WireGuard private key is derived from it by the library. So the VM tunnel and
+the machine tunnel never share a key, and both can use the same server at
+once. The key and its expiry live in ~/.config/dispvm/proton/credentials.json,
+mode 600. Nothing secret is ever printed.
+"""
+import asyncio
+import json
+import os
+import re
+import sys
+import time
+
+CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "dispvm")
+CRED_FILE = os.path.join(CONF_DIR, "proton", "credentials.json")
+# Renew when less than this is left. Proton's certificates last 7 days.
+RENEW_BEFORE_S = 24 * 3600
+# Proton's servers answer WireGuard on 51820 unless the client config says otherwise.
+DEFAULT_WG_PORT = 51820
+IPV4 = re.compile(r"^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$")
+WG_KEY = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
+# Shown in the panel, so bounded and plain.
+NAME = re.compile(r"^[^\x00-\x1f<>]{1,64}$")
+
+
+def out(obj, code=0):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.exit(code)
+
+
+def fail(reason, message, code=1):
+    # reason is a fixed code the panel translates; message is English, for logs.
+    out({"ok": False, "reason": reason, "message": message[:300]}, code)
+
+
+def load_library():
+    try:
+        from proton.vpn.core.session_holder import SessionHolder, ClientTypeMetadata
+    except ImportError:
+        fail("no-library", "python-proton-vpn-api-core is not installed (it comes with proton-vpn-cli)")
+    return SessionHolder, ClientTypeMetadata
+
+
+def session():
+    SessionHolder, ClientTypeMetadata = load_library()
+    # The session in the keyring belongs to the CLI, so the requests made with
+    # it say they come from the CLI's client type, the same as the CLI's own.
+    holder = SessionHolder(client_type_metadata=ClientTypeMetadata(type="cli"))
+    s = holder.session
+    if not s.logged_in or s.vpn_account is None:
+        fail("signed-out", "the Proton VPN CLI is not signed in (run: protonvpn signin)")
+    return s
+
+
+async def server_list(s):
+    """The cached server list, refreshed when Proton says it is stale."""
+    sl = s.server_list
+    try:
+        if sl is None or sl.expired:
+            sl = await s.fetch_server_list()
+        elif sl.loads_expired:
+            sl = await s.update_server_loads()
+    except Exception as e:  # offline: the cached list is still a fine menu
+        if sl is None:
+            fail("unreachable", f"no cached server list and Proton is unreachable ({type(e).__name__})")
+    return sl
+
+
+def usable(sl, tier):
+    from proton.vpn.session.servers.types import ServerFeatureEnum
+    skip = ServerFeatureEnum.SECURE_CORE | ServerFeatureEnum.TOR
+    for srv in sl.logicals:
+        if not srv.enabled or srv.tier > tier or getattr(srv, "under_maintenance", False):
+            continue
+        feats = 0
+        for f in srv.features:
+            feats |= f
+        if feats & skip:
+            continue
+        yield srv
+
+
+def country_name(code, fallback):
+    try:
+        from proton.vpn.session.servers.country_codes import get_country_name_by_code
+        name = get_country_name_by_code(code)
+        if name:
+            return name
+    except Exception:
+        pass
+    return fallback or code
+
+
+# --- credentials -------------------------------------------------------------
+
+def read_creds():
+    try:
+        with open(CRED_FILE) as f:
+            data = json.load(f)
+        if isinstance(data.get("ed25519_privatekey"), str) and isinstance(data.get("expires"), (int, float)):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def write_creds(data):
+    os.makedirs(os.path.dirname(CRED_FILE), mode=0o700, exist_ok=True)
+    tmp = CRED_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, CRED_FILE)
+
+
+async def credentials(s, force=False):
+    """Return (VPNSecrets, renewed). Renews the certificate when it runs out soon."""
+    from proton.vpn.session.credentials import VPNSecrets, VPNPubkeyCredentials
+    from proton.vpn.session.fetcher import VPNSessionFetcher
+    data = read_creds()
+    secrets = VPNSecrets(ed25519_privatekey=data["ed25519_privatekey"]) if data else VPNSecrets()
+    if data and not force and data["expires"] - time.time() > RENEW_BEFORE_S:
+        return secrets, False
+    try:
+        cert = await VPNSessionFetcher(s).fetch_certificate(client_public_key=secrets.ed25519_pk_pem)
+        # Refuses a certificate that was not issued for this key.
+        VPNPubkeyCredentials(cert, secrets, strict=True)
+    except Exception as e:
+        if data and data["expires"] - time.time() > 300:
+            return secrets, False  # offline, but the old certificate still works
+        fail("certificate", f"could not get a VPN certificate from Proton ({type(e).__name__})")
+    write_creds({"ed25519_privatekey": secrets.ed25519_privatekey, "expires": int(cert.ExpirationTime)})
+    return secrets, True
+
+
+# --- commands ----------------------------------------------------------------
+
+def cmd_info():
+    out({"id": "proton", "name": "Proton VPN", "locations": True})
+
+
+def cmd_status():
+    s = session()
+    acct = s.vpn_account
+    creds = read_creds()
+    out({"ok": True, "ready": True, "tier": acct.max_tier, "plan": acct.plan_title or "",
+         "certificateExpires": int(creds["expires"]) if creds else 0})
+
+
+async def cmd_locations():
+    s = session()
+    sl = await server_list(s)
+    tier = s.vpn_account.max_tier
+    countries = {}
+    for srv in usable(sl, tier):
+        code = (srv.exit_country or "").upper()
+        if not re.match(r"^[A-Z]{2}$", code):
+            continue
+        c = countries.setdefault(code, {"id": code, "name": country_name(code, srv.exit_country_name), "items": {}, "load": 100})
+        c["load"] = min(c["load"], srv.load)
+        city = srv.city or ""
+        if not city or not NAME.match(city):
+            continue
+        it = c["items"].setdefault(city, {"id": city, "name": city, "load": 100, "servers": 0})
+        it["load"] = min(it["load"], srv.load)
+        it["servers"] += 1
+    groups = []
+    for code in sorted(countries, key=lambda k: countries[k]["name"]):
+        c = countries[code]
+        if not NAME.match(c["name"]):
+            c["name"] = code
+        c["items"] = sorted(c["items"].values(), key=lambda i: i["name"])
+        groups.append(c)
+    out({"ok": True, "groups": groups})
+
+
+async def cmd_select(country, city):
+    dest = os.environ.get("DISPVM_WG_OUT", "")
+    if not dest:
+        fail("usage", "DISPVM_WG_OUT is not set")
+    country = country.upper()
+    if not re.match(r"^[A-Z]{2}$", country):
+        fail("usage", "country must be a two-letter code")
+    s = session()
+    sl = await server_list(s)
+    tier = s.vpn_account.max_tier
+    pool = [x for x in usable(sl, tier) if x.exit_country.upper() == country]
+    if city:
+        pool = [x for x in pool if (x.city or "").lower() == city.lower()]
+    pool = [x for x in pool if any(p.enabled for p in x.physical_servers)]
+    if not pool:
+        fail("no-server", f"no server your plan can use in {city + ', ' if city else ''}{country}")
+    best = min(pool, key=lambda x: x.score)
+    phys = best.get_random_physical_server()
+    if not IPV4.match(phys.entry_ip or "") or not WG_KEY.match(phys.x25519_pk or ""):
+        fail("bad-server", f"server {best.name} has no usable WireGuard endpoint")
+    port = DEFAULT_WG_PORT
+    try:
+        udp = s.client_config.wireguard_ports.udp
+        if udp and 0 < int(udp[0]) < 65536:
+            port = int(udp[0])
+    except Exception:
+        pass
+    secrets, _ = await credentials(s)
+    # Proton gives every WireGuard client the same inside address and resolver;
+    # the library's own NetworkManager backend uses these two values too.
+    conf = (
+        "[Interface]\n"
+        f"PrivateKey = {secrets.wireguard_privatekey}\n"
+        "Address = 10.2.0.2/32\n"
+        "DNS = 10.2.0.1\n"
+        "\n"
+        "[Peer]\n"
+        f"PublicKey = {phys.x25519_pk}\n"
+        "AllowedIPs = 0.0.0.0/0\n"
+        f"Endpoint = {phys.entry_ip}:{port}\n"
+        "PersistentKeepalive = 25\n"
+    )
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(conf)
+    name = country_name(country, best.exit_country_name)
+    label = f"{best.city}, {name}" if best.city else name
+    out({"ok": True, "label": label, "server": best.name, "load": best.load})
+
+
+async def cmd_refresh():
+    s = session()
+    _, renewed = await credentials(s)
+    out({"ok": True, "renewed": renewed})
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd == "info":
+        cmd_info()
+    elif cmd == "status":
+        cmd_status()
+    elif cmd == "locations":
+        asyncio.run(cmd_locations())
+    elif cmd == "select" and len(argv) >= 3:
+        asyncio.run(cmd_select(argv[2], argv[3] if len(argv) > 3 else ""))
+    elif cmd == "refresh":
+        asyncio.run(cmd_refresh())
+    else:
+        fail("usage", "proton info|status|locations|select COUNTRY [CITY]|refresh", 2)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv)
+    except SystemExit:
+        raise
+    except Exception as e:  # never let a traceback carry session data out
+        fail("error", f"{type(e).__name__}")

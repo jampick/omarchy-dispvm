@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# dispvm: a browser in a throwaway micro VM, shown as a normal window.
+#
+#   dispvm launch [--vpn|--no-vpn] [-e chromium|firefox] [URL]
+#                       start one; nothing it does survives the window closing
+#   dispvm list         running VMs, one JSON object per line
+#   dispvm stop ID|all  close a VM (or all of them)
+#   dispvm status       one JSON object for the bar panel
+#   dispvm doctor       what is missing on this machine, as JSON
+#   dispvm build        build the three images (browser, open exit, VPN exit)
+#   dispvm settings     print the settings as JSON
+#   dispvm set KEY VAL  engine chromium|firefox, vpn true|false, provider NAME
+#   dispvm vpn providers|status|locations|select GROUP [ITEM]|restart|stop
+#
+# The VM has no network card that leads anywhere. Its web traffic goes through
+# one of two exits on an internal podman network: an open proxy that refuses
+# private and Tailscale addresses, or a WireGuard tunnel (wireproxy) set up by
+# a VPN provider in providers/. With --vpn and no tunnel, the VM gets no
+# network at all. The window comes back through waypipe on a restricted
+# Wayland connection (no screen capture, no clipboard manager, no virtual
+# keyboard) with a "[DISP] " or "[DISP VPN] " title prefix added on the host,
+# where the page cannot remove it.
+#
+# Started from a key binding (no terminal), output goes to
+# $XDG_RUNTIME_DIR/dispvm.log and a failure shows a notification.
+set -euo pipefail
+HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dispvm"
+SETTINGS="$CONF_DIR/settings.json"
+VPN_DIR="$CONF_DIR/vpn"
+VPN_CONF="$VPN_DIR/active.conf"
+VPN_META="$VPN_DIR/active.json"
+RUN_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/dispvm"
+THEME_DIR="$HOME/.local/state/omarchy/current/theme"
+IMAGE=localhost/dispvm-browser:latest
+PROXY_IMAGE=localhost/dispvm-proxy:latest
+VPN_IMAGE=localhost/dispvm-vpn:latest
+JAIL=dispvm-jail OUT=dispvm-out
+LABEL=org.omarchy.plugin=jampick.dispvm
+# Tests set this to tell their windows apart from real ones.
+TITLE_TAG="${DISPVM_TITLE_TAG:-}"
+
+die() { echo "dispvm: $*" >&2; exit 1; }
+json_str() { jq -Rn --arg s "$1" '$s'; }
+
+# Tell the bar widget something changed, if the shell is running. Never fails.
+ping_shell() { command -v omarchy-shell >/dev/null && omarchy-shell -q jampick.dispvm refresh >/dev/null 2>&1 || true; }
+
+# --- settings -----------------------------------------------------------------
+
+settings_json() {
+    local defaults='{"engine":"chromium","vpn":false,"provider":"proton","ramMib":4096,"cpus":4}'
+    if [ -f "$SETTINGS" ] && jq -e 'type == "object"' "$SETTINGS" >/dev/null 2>&1; then
+        jq -c --argjson d "$defaults" '$d + .' "$SETTINGS"
+    else
+        echo "$defaults"
+    fi
+}
+setting() { settings_json | jq -r --arg k "$1" '.[$k] | if . == null then empty else tostring end'; }
+
+set_setting() { # key value
+    local key=$1 val=$2 arg
+    case "$key" in
+        engine) [[ "$val" =~ ^(chromium|firefox)$ ]] || die "engine must be chromium or firefox"; arg=(--arg v "$val") ;;
+        vpn) [[ "$val" =~ ^(true|false)$ ]] || die "vpn must be true or false"; arg=(--argjson v "$val") ;;
+        provider) provider_path "$val" >/dev/null || die "no VPN provider called $val"; arg=(--arg v "$val") ;;
+        ramMib) [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 1024 ] && [ "$val" -le 32768 ] || die "ramMib must be 1024 to 32768"; arg=(--argjson v "$val") ;;
+        cpus) [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 1 ] && [ "$val" -le 16 ] || die "cpus must be 1 to 16"; arg=(--argjson v "$val") ;;
+        *) die "unknown setting $key" ;;
+    esac
+    mkdir -p "$CONF_DIR"
+    local tmp; tmp="$(mktemp "$SETTINGS.XXXX")"
+    settings_json | jq --arg k "$key" "${arg[@]}" '.[$k] = $v' > "$tmp"
+    mv "$tmp" "$SETTINGS"
+    ping_shell
+}
+
+# --- theme ----------------------------------------------------------------------
+
+# The browser takes Omarchy's theme colour the same way Omarchy hands it to the
+# host's Chromium: chromium.theme holds "r,g,b". colors.toml's background is the
+# fallback. Anything that does not parse means no colour, not a wrong one.
+theme_color() {
+    local rgb="" r g b
+    [ -f "$THEME_DIR/chromium.theme" ] && rgb="$(tr -d ' \n' < "$THEME_DIR/chromium.theme")"
+    if [[ "$rgb" =~ ^([0-9]{1,3}),([0-9]{1,3}),([0-9]{1,3})$ ]]; then
+        r=${BASH_REMATCH[1]} g=${BASH_REMATCH[2]} b=${BASH_REMATCH[3]}
+        if [ "$r" -le 255 ] && [ "$g" -le 255 ] && [ "$b" -le 255 ]; then
+            printf '#%02x%02x%02x\n' "$r" "$g" "$b"; return
+        fi
+    fi
+    [ -f "$THEME_DIR/colors.toml" ] || return 0
+    sed -n 's/^background *= *"\(#[0-9a-fA-F]\{6\}\)".*/\1/p' "$THEME_DIR/colors.toml" | head -1
+}
+theme_scheme() {
+    if [ -f "$THEME_DIR/light.mode" ] || grep -Eq '^mode *= *"light"' "$THEME_DIR/colors.toml" 2>/dev/null; then
+        echo light
+    else
+        echo dark
+    fi
+}
+
+# --- networks and exits -----------------------------------------------------------
+
+jail_prefix() { podman network inspect "$JAIL" --format '{{range .Subnets}}{{.Subnet}}{{end}}' | sed -n 's|^\([0-9]*\.[0-9]*\.[0-9]*\)\.0/24$|\1|p'; }
+exit_ip() { case "$1" in open) echo "$(jail_prefix).3" ;; vpn) echo "$(jail_prefix).4" ;; esac; }
+running() { [ "$(podman inspect "$1" --format '{{.State.Running}}' 2>/dev/null)" = true ]; }
+
+nets_up() {
+    podman network exists "$JAIL" || podman network create --internal --label "$LABEL" "$JAIL" >/dev/null
+    podman network exists "$OUT" || podman network create --label "$LABEL" "$OUT" >/dev/null
+    [ -n "$(jail_prefix)" ] || die "$JAIL is not a /24 network; remove it with: podman network rm $JAIL"
+}
+
+exit_up() { # open|vpn
+    local mode=$1 name="dispvm-exit-$1"
+    nets_up
+    running "$name" && return 0
+    podman rm -f "$name" >/dev/null 2>&1 || true
+    if [ "$mode" = vpn ]; then
+        [ -f "$VPN_CONF" ] || die "no VPN location chosen yet (dispvm vpn select, or pick one in the panel)"
+        # wireproxy reaches only the VPN endpoint itself; everything it proxies
+        # goes into the tunnel, names included. A dead tunnel means no network.
+        podman run -d --name "$name" --label "$LABEL" --restart=unless-stopped \
+            --network "$OUT" --network "$JAIL:ip=$(exit_ip vpn)" \
+            --cap-drop=ALL --read-only --tmpfs /tmp \
+            -v "$VPN_CONF:/opt/wireproxy/wg.conf:ro" "$VPN_IMAGE" >/dev/null
+    else
+        podman run -d --name "$name" --label "$LABEL" --restart=unless-stopped \
+            --network "$OUT" --network "$JAIL:ip=$(exit_ip open)" \
+            --cap-drop=ALL --cap-add=SETUID --cap-add=SETGID --read-only \
+            --tmpfs /run --tmpfs /var/cache/squid --tmpfs /var/log/squid --tmpfs /tmp \
+            "$PROXY_IMAGE" >/dev/null
+    fi
+}
+exit_down() { podman rm -f "dispvm-exit-$1" >/dev/null 2>&1 || true; }
+
+# --- VPN providers ----------------------------------------------------------------
+
+provider_path() {
+    [[ "$1" =~ ^[a-z0-9-]+$ ]] || return 1
+    [ -x "$HERE/providers/$1" ] || return 1
+    echo "$HERE/providers/$1"
+}
+# Provider output is capped, like everything else that reaches the shell.
+provider() { # name cmd [args]
+    local p; p="$(provider_path "$1")" || die "no VPN provider called $1"; shift
+    DISPVM_MAX_BYTES=262144 "$HERE/bin/dispvm-run" "$p" "$@"
+}
+
+vpn_meta() { [ -f "$VPN_META" ] && jq -c . "$VPN_META" 2>/dev/null || echo null; }
+
+vpn_select() { # group [item]
+    local prov; prov="$(setting provider)"
+    mkdir -p "$VPN_DIR"; chmod 700 "$VPN_DIR"
+    local tmp out; tmp="$(umask 077; mktemp "$VPN_DIR/new.XXXX")"
+    if ! out="$(DISPVM_WG_OUT="$tmp" provider "$prov" select "$@")"; then
+        rm -f "$tmp"; return 1
+    fi
+    [ -s "$tmp" ] || { rm -f "$tmp"; die "$prov wrote no WireGuard config"; }
+    chmod 600 "$tmp"; mv "$tmp" "$VPN_CONF"
+    local mtmp; mtmp="$(mktemp "$VPN_META.XXXX")"
+    echo "$out" | jq -c --arg p "$prov" --arg g "${1:-}" --arg i "${2:-}" --arg t "$(date -Iseconds)" \
+        '{provider: $p, group: $g, item: $i, label: (.label // ""), server: (.server // ""), chosen: $t}' > "$mtmp"
+    mv "$mtmp" "$VPN_META"
+    # VMs already on the tunnel move to the new location with the exit.
+    if podman container exists dispvm-exit-vpn; then exit_down vpn; exit_up vpn; fi
+    ping_shell
+    cat "$VPN_META"
+}
+
+# Renew whatever the provider needs (a certificate, say) before a launch. A
+# provider that cannot reach its API but still holds valid credentials says ok.
+vpn_refresh() {
+    local prov; prov="$(jq -r '.provider // empty' "$VPN_META" 2>/dev/null)"
+    [ -n "$prov" ] || prov="$(setting provider)"
+    DISPVM_WG_OUT="$VPN_CONF" provider "$prov" refresh >/dev/null
+}
+
+# --- VMs ----------------------------------------------------------------------------
+
+list_vms() {
+    podman ps --filter "label=$LABEL" --filter label=dispvm.role=vm \
+        --format '{{.Names}}	{{.Labels}}	{{.Created}}' 2>/dev/null |
+    while IFS=$'\t' read -r name labels created; do
+        local net=open engine=chromium
+        [[ "$labels" == *"dispvm.net:vpn"* ]] && net=vpn
+        [[ "$labels" == *"dispvm.engine:firefox"* ]] && engine=firefox
+        jq -cn --arg id "${name#dispvm-vm-}" --arg net "$net" --arg engine "$engine" \
+            --arg started "$(podman inspect "$name" --format '{{.State.StartedAt.Unix}}' 2>/dev/null || echo 0)" \
+            '{id: $id, net: $net, engine: $engine, started: ($started | tonumber? // 0)}'
+    done
+}
+
+stop_vm() {
+    local id=$1
+    if [ "$id" = all ]; then
+        list_vms | jq -r .id | while read -r v; do stop_vm "$v"; done
+        return 0
+    fi
+    [[ "$id" =~ ^[0-9a-f]{8}$ ]] || die "not a VM id: $id"
+    podman rm -f -t 2 "dispvm-vm-$id" "dispvm-bridge-$id" >/dev/null 2>&1 || true
+    ping_shell
+}
+
+doctor_json() {
+    local podman=false krun=false waypipe=false images=false proton_lib=false secctx=false
+    command -v podman >/dev/null && podman=true
+    command -v krun >/dev/null && krun=true
+    command -v waypipe >/dev/null && waypipe=true
+    waypipe --help 2>&1 | grep -q -- '--secctx' && secctx=true
+    if $podman && podman image exists "$IMAGE" && podman image exists "$PROXY_IMAGE" && podman image exists "$VPN_IMAGE"; then images=true; fi
+    /usr/bin/python3 -I -c 'import proton.vpn.core' >/dev/null 2>&1 && proton_lib=true
+    jq -cn --argjson podman $podman --argjson krun $krun --argjson waypipe $waypipe --argjson secctx $secctx \
+        --argjson images $images --argjson protonLib $proton_lib \
+        '{podman: $podman, krun: $krun, waypipe: $waypipe, secctx: $secctx, images: $images, protonLib: $protonLib,
+          ready: ($podman and $krun and $waypipe and $secctx and $images)}'
+}
+
+status_json() {
+    local vms; vms="$(list_vms | jq -cs .)"
+    jq -cn --argjson settings "$(settings_json)" --argjson doctor "$(doctor_json)" \
+        --argjson vpn "$(vpn_meta)" --argjson vms "$vms" \
+        --argjson tunnel "$(running dispvm-exit-vpn && echo true || echo false)" \
+        --arg color "$(theme_color)" --arg scheme "$(theme_scheme)" \
+        '{settings: $settings, doctor: $doctor, vpn: $vpn, tunnelUp: $tunnel, vms: $vms,
+          theme: {color: $color, scheme: $scheme}}'
+}
+
+launch() {
+    local engine net url=""
+    engine="$(setting engine)"
+    net=open; [ "$(setting vpn)" = true ] && net=vpn
+    while [ $# -gt 0 ]; do case "$1" in
+        -e) engine="${2:?-e chromium|firefox}"; shift 2 ;;
+        --vpn) net=vpn; shift ;;
+        --no-vpn) net=open; shift ;;
+        --) shift; url="${1:-}"; break ;;
+        -*) die "unknown option $1" ;;
+        *) url="$1"; shift ;;
+    esac; done
+    [[ "$engine" =~ ^(chromium|firefox)$ ]] || die "engine must be chromium or firefox"
+    if [ -n "$url" ]; then [[ "$url" =~ ^https?://[^[:space:]]+$ ]] || die "URL must start with http:// or https://"; fi
+
+    if [ ! -t 1 ]; then
+        exec >>"${XDG_RUNTIME_DIR:-/tmp}/dispvm.log" 2>&1
+        trap 'rc=$?; [ $rc -ne 0 ] && notify-send -u critical "Disposable VM" "Failed to start (exit $rc). See $XDG_RUNTIME_DIR/dispvm.log"' ERR
+    fi
+    echo "--- $(date -Iseconds) launch engine=$engine net=$net"
+
+    local id; id="$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    local prefix="[DISP${TITLE_TAG:+ $TITLE_TAG}] "
+    [ "$net" = vpn ] && prefix="[DISP${TITLE_TAG:+ $TITLE_TAG} VPN] "
+
+    mkdir -p "$RUN_DIR"; chmod 700 "$RUN_DIR"
+    (
+        flock 9
+        if [ "$net" = vpn ]; then vpn_refresh || die "the VPN provider could not renew its credentials"; fi
+        exit_up "$net"
+    ) 9>"$RUN_DIR/net.lock"
+    local prefix3; prefix3="$(jail_prefix)"
+    local dir="$RUN_DIR/$id"; mkdir -p "$dir"; chmod 700 "$dir"
+
+    cleanup() {
+        podman rm -f -t 2 "dispvm-vm-$id" "dispvm-bridge-$id" >/dev/null 2>&1 || true
+        [ -n "${wp:-}" ] && kill "$wp" 2>/dev/null || true
+        rm -rf "$dir"
+        ping_shell
+    }
+    trap cleanup EXIT
+
+    # Host side of the window channel, on a sandboxed Wayland connection.
+    waypipe --no-gpu -s "$dir/wp.sock" --secctx "dispvm" --title-prefix "$prefix" client &
+    wp=$!
+    for _ in $(seq 50); do [ -S "$dir/wp.sock" ] && break; sleep 0.1; done
+    [ -S "$dir/wp.sock" ] || die "waypipe did not start"
+
+    # A fixed address for the VM, so the relay can refuse everyone else on the
+    # jail network. The VM has no network card of its own to fake another one.
+    local used vmip="" c
+    used="$(podman network inspect "$JAIL" --format '{{range .Containers}}{{range .Interfaces}}{{range .Subnets}}{{.IPNet}} {{end}}{{end}}{{end}}' 2>/dev/null || true)"
+    for _ in $(seq 40); do
+        c="$prefix3.$(( (RANDOM % 200) + 20 ))"
+        case " $used" in *" $c/"*) ;; *) vmip=$c; break ;; esac
+    done
+    [ -n "$vmip" ] || die "no free address on $JAIL"
+
+    # Relay from the jail network to the waypipe socket, for this VM's address only.
+    podman run -d --rm --name "dispvm-bridge-$id" --label "$LABEL" --label dispvm.role=bridge \
+        --network "$JAIL" --cap-drop=ALL --read-only \
+        -v "$dir:/wp" --entrypoint socat "$PROXY_IMAGE" -d -d \
+        "TCP-LISTEN:7000,fork,reuseaddr,range=$vmip/32" UNIX-CONNECT:/wp/wp.sock >/dev/null
+    for _ in $(seq 50); do podman logs "dispvm-bridge-$id" 2>&1 | grep -q "listening on" && break; sleep 0.1; done
+    local bridge; bridge="$(podman inspect "dispvm-bridge-$id" --format "{{(index .NetworkSettings.Networks \"$JAIL\").IPAddress}}")"
+
+    local args=(); [ -n "$url" ] && args=("$url")
+    ping_shell
+    podman run --rm --runtime=krun --name "dispvm-vm-$id" --hostname "disp-$id" \
+        --label "$LABEL" --label dispvm.role=vm --label "dispvm.net=$net" --label "dispvm.engine=$engine" \
+        --annotation "krun.ram_mib=$(setting ramMib)" --annotation "krun.cpus=$(setting cpus)" \
+        --network "$JAIL:ip=$vmip" --env-host=false --shm-size 1g \
+        -e ENGINE="$engine" -e DISPLAY_BRIDGE="$bridge:7000" -e PROXY_HOSTPORT="$(exit_ip "$net"):3128" \
+        -e THEME_COLOR="$(theme_color)" -e COLOR_SCHEME="$(theme_scheme)" \
+        "$IMAGE" /bin/bash /start.sh "${args[@]}"
+}
+
+case "${1:-}" in
+    launch) shift; launch "$@" ;;
+    list) list_vms ;;
+    stop) stop_vm "${2:?dispvm stop ID|all}" ;;
+    status) status_json ;;
+    doctor) doctor_json ;;
+    settings) settings_json ;;
+    set) set_setting "${2:?dispvm set KEY VALUE}" "${3:?dispvm set KEY VALUE}" ;;
+    theme) jq -cn --arg c "$(theme_color)" --arg s "$(theme_scheme)" '{color: $c, scheme: $s}' ;;
+    build)
+        podman build -t "$IMAGE" "$HERE/image/browser"
+        podman build -t "$PROXY_IMAGE" "$HERE/image/proxy"
+        podman build -t "$VPN_IMAGE" "$HERE/image/vpn" ;;
+    vpn)
+        case "${2:-status}" in
+            providers)
+                for p in "$HERE"/providers/*; do [ -x "$p" ] && "$p" info 2>/dev/null; done | jq -cs . ;;
+            status) provider "$(setting provider)" status ;;
+            locations) provider "$(setting provider)" locations ;;
+            select) shift 2; vpn_select "${1:?dispvm vpn select GROUP [ITEM]}" "${2:-}" ;;
+            restart) exit_down vpn; exit_up vpn; ping_shell ;;
+            stop) exit_down vpn; ping_shell ;;
+            *) die "dispvm vpn providers|status|locations|select|restart|stop" ;;
+        esac ;;
+    -h|--help|"") sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command $1 (dispvm --help)" ;;
+esac

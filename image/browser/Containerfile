@@ -1,0 +1,13 @@
+# Browser image for a disposable micro VM. Arch, so waypipe matches the host's version.
+# The first RUN line matches the prototype's on purpose, so a machine that built
+# that image reuses the cached layer instead of downloading 1.5 GB again.
+FROM docker.io/library/archlinux:latest
+RUN pacman -Syu --noconfirm --needed firefox chromium waypipe socat mesa noto-fonts ttf-liberation noto-fonts-emoji \
+    && pacman -Scc --noconfirm \
+    && useradd -m -u 1000 -s /bin/bash web
+COPY policies/chromium/ /etc/chromium/policies/managed/
+COPY policies/firefox/policies.json /usr/lib/firefox/distribution/policies.json
+COPY start.sh /start.sh
+ENV MOZ_ENABLE_WAYLAND=1
+LABEL org.omarchy.plugin="jampick.dispvm"
+CMD ["/bin/bash", "/start.sh"]

@@ -1,0 +1,25 @@
+{
+  "policies": {
+    "Proxy": { "Mode": "manual", "HTTPProxy": "PROXY_HOSTPORT", "UseHTTPProxyForAllProtocols": true, "Locked": true },
+    "SearchEngines": { "Default": "DuckDuckGo" },
+    "PasswordManagerEnabled": false,
+    "OfferToSaveLogins": false,
+    "AutofillAddressEnabled": false,
+    "AutofillCreditCardEnabled": false,
+    "DisableFirefoxAccounts": true,
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "BackgroundAppUpdate": false,
+    "Cookies": { "Behavior": "reject-foreign", "Locked": true },
+    "DNSOverHTTPS": { "Enabled": false, "Locked": true },
+    "DontCheckDefaultBrowser": true,
+    "OverrideFirstRunPage": "",
+    "OverridePostUpdatePage": "",
+    "Preferences": {
+      "media.peerconnection.ice.proxy_only": { "Value": true, "Status": "locked" },
+      "dom.security.https_first": { "Value": true, "Status": "locked" },
+      "layout.css.prefers-color-scheme.content-override": { "Value": COLOR_SCHEME_FF, "Status": "default" },
+      "browser.theme.toolbar-theme": { "Value": COLOR_SCHEME_FF, "Status": "default" }
+    }
+  }
+}

@@ -1,4 +1,10 @@
+# WireGuard configs carry private keys and never belong in the repo.
 *.conf
 !prototype/**/wireproxy.conf
+!prototype/proxy/squid.conf
+!image/vpn/wireproxy.conf
+!image/proxy/squid.conf
+credentials.json
 /var/
 *.log
+node_modules/

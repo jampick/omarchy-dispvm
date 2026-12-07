@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Run a command with a hard cap on how many bytes of its output reach the shell.
+#
+# Quickshell's StdioCollector has no size limit: it collects a process's whole
+# stdout and hands it to QML. The Proton provider's output is built from a
+# server list Proton serves over the network, and the bar's shell process is
+# long-lived and owns every widget, so output that never stopped would be a
+# denial of service. The cap is applied here, in a separate process, so the
+# extra bytes are dropped before QML ever collects them. Same approach as the
+# jampick.protonvpn plugin.
+#
+# Truncating stdout kills the writer with SIGPIPE, so an over-limit call comes
+# back non-zero and the caller discards it rather than parsing half a record.
+set -uo pipefail
+
+limit=${DISPVM_MAX_BYTES:-65536}
+
+if [ $# -eq 0 ]; then
+  echo "usage: dispvm-run COMMAND [ARG...]" >&2
+  exit 2
+fi
+
+# stderr gets its own cap on its own pipe, so a flood on one stream can neither
+# hide nor consume the budget of the other.
+exec 3> >(head -c "$limit" >&2)
+
+"$@" 2>&3 | head -c "$limit"
+rc=${PIPESTATUS[0]}
+
+exec 3>&-
+wait 2>/dev/null
+
+exit "$rc"
