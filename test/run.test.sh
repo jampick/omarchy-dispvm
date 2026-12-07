@@ -301,6 +301,9 @@ eq 'and leaves the file alone' "$(cmp -s "$hy/bindings.lua" "$tmp/bindings.hand"
 eq 'without a backup' "$(baks bindings.lua)" "$n"
 "$dispvm" keys off >/dev/null
 eq 'off leaves hand-written lines alone too' "$(cmp -s "$hy/bindings.lua" "$tmp/bindings.hand" && echo same)" same
+{ cat "$tmp/bindings.hand"; for i in $(seq 3000); do echo "o.bind(\"SUPER + F$i\", \"Filler $i\", \"true\")"; done; } > "$hy/bindings.lua"
+eq 'and found in a long file too' "$("$dispvm" keys status)" hand
+cp "$tmp/bindings.hand" "$hy/bindings.lua"
 sed -i 's/^o\./-- o./' "$hy/bindings.lua"
 eq 'commented-out lines do not count' "$("$dispvm" keys status)" off
 cp "$tmp/bindings.orig" "$hy/bindings.lua"
@@ -427,6 +430,10 @@ case "\$1 \$2" in
   "logs dispvm-bridge-"*)
       echo "socat[1] N listening on AF=2 0.0.0.0:7000"
       [ -f "$lt/vm" ] && [ \$(( \$(date +%s) - \$(stat -c %Y "$lt/vm") )) -ge 1 ] && echo "socat[1] N accepting connection from AF=2 10.89.7.10:4242"
+      # A real relay logs on after that, enough that a reader that stops at
+      # the first match leaves podman writing into a closed pipe.
+      # Like podman, die of the broken pipe rather than carry on.
+      [ -f "$lt/vm" ] && { head -c 300000 /dev/zero | tr '\\0' 'x' | fold -w 100 || exit 141; }
       exit 0 ;;
   "run --rm") [ -f "$lt/vm-fails" ] && exit 125; touch "$lt/vm"; sleep 4; rm -f "$lt/vm" ;;
   *) exit 0 ;;

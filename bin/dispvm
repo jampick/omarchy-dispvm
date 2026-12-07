@@ -621,11 +621,15 @@ strip_block() { # option file
 has_block() { grep -q "^-- BEGIN $BLOCK_TAG $1 " "$2" 2>/dev/null; }
 
 # Lines outside the block that already do the same thing, written by hand.
+# Counted rather than grep -q, which stops reading at the first match and,
+# with pipefail, turns a found line into a failed pipeline.
 by_hand() { # option file
-    strip_block "$1" "$2" | sed -E 's/^[[:space:]]+//' | grep -v '^--' | case "$1" in
-        keys) grep -E '(o|hl)\.(re)?bind[[:space:]]*\(' | grep -Eq 'dispvm' ;;
-        borders) grep -Fq 'jampick.dispvm/hypr/dispvm.lua' ;;
-    esac
+    local n
+    n="$(strip_block "$1" "$2" | sed -E 's/^[[:space:]]+//' | { grep -v '^--' || true; } | case "$1" in
+        keys) { grep -E '(o|hl)\.(re)?bind[[:space:]]*\(' || true; } | grep -c 'dispvm' ;;
+        borders) grep -cF 'jampick.dispvm/hypr/dispvm.lua' ;;
+    esac || true)"
+    [ "${n:-0}" -gt 0 ]
 }
 
 hypr_state() { # option
@@ -1003,7 +1007,7 @@ doctor_json() {
     command -v podman >/dev/null && podman=true
     command -v krun >/dev/null && krun=true
     command -v waypipe >/dev/null && waypipe=true
-    waypipe --help 2>&1 | grep -q -- '--secctx' && secctx=true
+    [ "$(waypipe --help 2>&1 | grep -c -- '--secctx' || true)" -gt 0 ] && secctx=true
     # The OpenVPN exit and the Tor images are optional: only those choices need them.
     if $podman && podman image exists "$IMAGE" && podman image exists "$PROXY_IMAGE" && podman image exists "$VPN_IMAGE"; then images=true; fi
     if $podman && podman image exists "$TB_IMAGE" && podman image exists "$TOR_IMAGE"; then tor=true; fi
@@ -1114,7 +1118,9 @@ watch_window() { # title-prefix
     local n
     for ((n = 0; n < 1200; n++)); do
         [ -d "$DIR" ] || return 0
-        podman logs "dispvm-bridge-$ID" 2>&1 | grep -q 'accepting connection' && break
+        # grep -c reads to the end: grep -q would stop at the match and, with
+        # pipefail, the SIGPIPE podman gets would count as no match.
+        [ "$(podman logs "dispvm-bridge-$ID" 2>&1 | grep -c 'accepting connection' || true)" -gt 0 ] && break
         sleep 0.5
     done
     stage window
@@ -1249,7 +1255,7 @@ launch() {
         --network "$NET$ID:ip=$p.$A_BRIDGE" --cap-drop=ALL --read-only \
         -v "$DIR:/wp" --entrypoint socat "$PROXY_IMAGE" -d -d \
         "TCP-LISTEN:7000,fork,reuseaddr,range=$p.$A_VM/32" UNIX-CONNECT:/wp/wp.sock >/dev/null
-    for _ in $(seq 50); do podman logs "dispvm-bridge-$ID" 2>&1 | grep -q "listening on" && break; sleep 0.1; done
+    for _ in $(seq 50); do [ "$(podman logs "dispvm-bridge-$ID" 2>&1 | grep -c "listening on" || true)" -gt 0 ] && break; sleep 0.1; done
 
     local args=() img=$IMAGE; [ -n "$url" ] && args=("$url")
     [ "$engine" = tor ] && img=$TB_IMAGE

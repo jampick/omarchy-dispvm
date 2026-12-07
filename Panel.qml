@@ -12,7 +12,8 @@ import "Model.js" as Model
 // and keyboard, the way the first-party panels work. In its main view the
 // rows are: setup (only when something is missing), launch, browser, VPN,
 // provider, location and the provider's own options (only with the VPN on),
-// "Add your own VPN" (always), then the running VMs. The location picker swaps
+// "Add your own VPN" (always), the running VMs (and launches still starting),
+// then the Desktop options. The location picker swaps
 // the same list for the provider's groups (countries, or folders of configs),
 // then their items.
 Panel {
@@ -108,16 +109,17 @@ Panel {
     // is one step from a ready launch row.
     r.push({ kind: "addOwn" })
     if (svc.lastError !== "") r.push({ kind: "error", text: reasonText(svc.lastError, svc.lastErrorMessage) })
-    // Key bindings and borders live in the user's Hyprland config, so they are
-    // options here rather than lines to paste from the README.
-    r.push({ kind: "header", text: strings.t("section.desktop") })
-    r.push({ kind: "desktop", option: "keys" })
-    r.push({ kind: "desktop", option: "borders" })
-    r.push({ kind: "desktop", option: "browser" })
     if (svc.vms.length > 0) {
       r.push({ kind: "header", text: strings.t("section.running") })
       for (var i = 0; i < svc.vms.length; i++) r.push({ kind: "vm", vm: svc.vms[i] })
     }
+    // Key bindings, borders and the default browser live in the user's own
+    // config, so they are options here rather than lines to paste from the
+    // README. Set once, so they go last, after what is running.
+    r.push({ kind: "header", text: strings.t("section.desktop") })
+    r.push({ kind: "desktop", option: "keys" })
+    r.push({ kind: "desktop", option: "borders" })
+    r.push({ kind: "desktop", option: "browser" })
     return r
   }
 

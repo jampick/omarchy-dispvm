@@ -9,18 +9,20 @@
 #
 # where CONF holds one line, `output HEADLESS-1 resolution 1920x1080`.
 #
-#   test/look-panel.sh [--wait SECONDS] [--call 'js'] [--call-step N] [--out file.png]
+#   test/look-panel.sh [--wait SECONDS] [--call 'js'] [--call-step N] [--pill] [--out file.png]
 #
 # --call runs JavaScript with `w` bound to the widget once its status has
 # loaded, e.g. --call 'w.openPicker()' or --call 'w.picking = true; w.pickGroup = "CH"'.
 # It runs at step 2 (a step is half a second); --call-step runs it later, after
 # the first status has arrived, for example to put demo data in w.service.status.
+# --pill draws the bar button instead of the panel.
 set -uo pipefail
 plugin=$(cd "$(dirname "$0")/.." && pwd)
-out="${TMPDIR:-/tmp}/dispvm-panel.png" wait=3 call="" callstep=2
+out="${TMPDIR:-/tmp}/dispvm-panel.png" wait=3 call="" callstep=2 pill=false
 while (( $# )); do case $1 in
   --out) out=$2; shift 2 ;; --wait) wait=$2; shift 2 ;; --call) call=$2; shift 2 ;;
   --call-step) callstep=$2; shift 2 ;;
+  --pill) pill=true; shift ;;
   *) echo "usage: $0 [--wait S] [--call JS] [--call-step N] [--out file]" >&2; exit 2 ;;
 esac; done
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -43,7 +45,7 @@ ShellRoot {
   FloatingWindow {
     implicitWidth: 460; implicitHeight: 760
     color: Color.popups ? Color.popups.background : Color.background
-    Item { id: host; x: 20; y: 20; width: 420; height: root.c ? Math.min(720, root.c.implicitHeight) : 100 }
+    Item { id: host; x: 20; y: 20; width: $pill ? Math.max(40, root.c ? root.c.implicitWidth : 40) : 420; height: root.c ? Math.min(720, root.c.implicitHeight) : 100 }
   }
   Item { id: hidden; visible: false }
   Timer {
@@ -57,8 +59,8 @@ ShellRoot {
         var w = root.w
         $call
       } else if (root.step === 3) {
-        root.c = root.w.previewContent()
-        root.c.parent = host
+        if ($pill) { root.w.parent = host; root.w.width = root.w.implicitWidth; root.w.height = root.w.implicitHeight; root.c = root.w }
+        else { root.c = root.w.previewContent(); root.c.parent = host }
       } else if (root.step === $steps) {
         host.grabToImage(function(r) { r.saveToFile($shot); console.log("LOOK_SAVED"); Qt.quit() })
       }
