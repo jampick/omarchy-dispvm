@@ -1,7 +1,13 @@
 #!/bin/bash
-# Draws the panel's content in a floating window that takes no focus, on
-# workspace 1, and saves a picture of it. `omarchy agent look plugin` draws only
-# the bar button, and opening the real panel would take the keyboard.
+# Draws the panel's content in a plain window and saves a picture of it.
+# `omarchy agent look plugin` draws only the bar button, and opening the real
+# panel would take the keyboard. Run it inside a headless compositor so nothing
+# shows on your desktop:
+#
+#   WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman sway -c CONF &
+#   env -u HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY=wayland-N test/look-panel.sh
+#
+# where CONF holds one line, `output HEADLESS-1 resolution 1920x1080`.
 #
 #   test/look-panel.sh [--wait SECONDS] [--call 'js'] [--out file.png]
 #
@@ -58,8 +64,11 @@ ShellRoot {
   }
 }
 QML
-command="export HOME=${HOME@Q} OMARCHY_PATH=${OMARCHY_PATH@Q} QT_QPA_PLATFORMTHEME= QT_STYLE_OVERRIDE=; exec timeout 40 quickshell -p ${work@Q}/config --no-color >${work@Q}/log 2>&1"
-hyprctl dispatch "hl.dsp.exec_cmd($(jq -Rn --arg c "bash -c ${command@Q}" '$c'), { float = true, no_initial_focus = true, workspace = '1 silent' })" >/dev/null
+if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+  echo "look-panel.sh: run this inside a headless compositor, not on the desktop (see the top of this file)" >&2
+  exit 2
+fi
+QT_QPA_PLATFORMTHEME= QT_STYLE_OVERRIDE= timeout 40 quickshell -p "$work/config" --no-color >"$work/log" 2>&1 </dev/null &
 for _ in $(seq 80); do grep -qE "LOOK_SAVED|LOOK_ERROR" "$work/log" 2>/dev/null && break; sleep 0.5; done
 sleep 0.3
 pgrep -f -- "quickshell -p $work/config" | xargs -r kill 2>/dev/null
