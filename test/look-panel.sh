@@ -1,0 +1,68 @@
+#!/bin/bash
+# Draws the panel's content in a floating window that takes no focus, on
+# workspace 1, and saves a picture of it. `omarchy agent look plugin` draws only
+# the bar button, and opening the real panel would take the keyboard.
+#
+#   test/look-panel.sh [--wait SECONDS] [--call 'js'] [--out file.png]
+#
+# --call runs JavaScript with `w` bound to the widget once its status has
+# loaded, e.g. --call 'w.openPicker()' or --call 'w.picking = true; w.pickGroup = "CH"'.
+set -uo pipefail
+plugin=$(cd "$(dirname "$0")/.." && pwd)
+out="${TMPDIR:-/tmp}/dispvm-panel.png" wait=3 call=""
+while (( $# )); do case $1 in
+  --out) out=$2; shift 2 ;; --wait) wait=$2; shift 2 ;; --call) call=$2; shift 2 ;;
+  *) echo "usage: $0 [--wait S] [--call JS] [--out file]" >&2; exit 2 ;;
+esac; done
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/config"
+for item in "$OMARCHY_PATH"/shell/*; do
+  [[ $(basename "$item") == "shell.qml" ]] || ln -s "$item" "$work/config/$(basename "$item")"
+done
+url=$(jq -Rn --arg p "$plugin/Panel.qml" '"file://" + ($p | split("/") | map(@uri) | join("/"))')
+shot=$(jq -Rn --arg p "$work/shot.png" '$p')
+steps=$(( wait * 2 + 2 ))
+cat > "$work/config/shell.qml" <<QML
+import QtQuick
+import Quickshell
+import qs.Commons
+ShellRoot {
+  id: root
+  property var w
+  property var c
+  property int step: 0
+  FloatingWindow {
+    implicitWidth: 460; implicitHeight: 760
+    color: Color.popups ? Color.popups.background : Color.background
+    Item { id: host; x: 20; y: 20; width: 420; height: root.c ? Math.min(720, root.c.implicitHeight) : 100 }
+  }
+  Item { id: hidden; visible: false }
+  Timer {
+    interval: 500; repeat: true; running: true
+    onTriggered: {
+      if (root.step === 0) {
+        var comp = Qt.createComponent($url)
+        if (comp.status !== Component.Ready) { console.log("LOOK_ERROR " + comp.errorString()); Qt.quit(); return }
+        root.w = comp.createObject(hidden, { moduleName: "preview" })
+      } else if (root.step === 2) {
+        var w = root.w
+        $call
+      } else if (root.step === 3) {
+        root.c = root.w.previewContent()
+        root.c.parent = host
+      } else if (root.step === $steps) {
+        host.grabToImage(function(r) { r.saveToFile($shot); console.log("LOOK_SAVED"); Qt.quit() })
+      }
+      root.step++
+    }
+  }
+}
+QML
+command="export HOME=${HOME@Q} OMARCHY_PATH=${OMARCHY_PATH@Q} QT_QPA_PLATFORMTHEME= QT_STYLE_OVERRIDE=; exec timeout 40 quickshell -p ${work@Q}/config --no-color >${work@Q}/log 2>&1"
+hyprctl dispatch "hl.dsp.exec_cmd($(jq -Rn --arg c "bash -c ${command@Q}" '$c'), { float = true, no_initial_focus = true, workspace = '1 silent' })" >/dev/null
+for _ in $(seq 80); do grep -qE "LOOK_SAVED|LOOK_ERROR" "$work/log" 2>/dev/null && break; sleep 0.5; done
+sleep 0.3
+pgrep -f -- "quickshell -p $work/config" | xargs -r kill 2>/dev/null
+grep -E "WARN|ERROR" "$work/log" | grep -F "$plugin" | sed -E 's/^ *(WARN|ERROR)[^:]*: //' | sort -u | head -20
+grep "LOOK_ERROR" "$work/log"
+[ -s "$work/shot.png" ] && cp "$work/shot.png" "$out" && echo "screenshot: $out"

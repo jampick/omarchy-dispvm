@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "jampick.dispvm",
+  "name": "Disposable VM",
+  "version": "0.1.0",
+  "author": "jampick",
+  "license": "MIT",
+  "description": "A browser in a throwaway micro VM, from a key or the bar, with an optional VPN per launch.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Disposable VM",
+    "description": "Start a browser in a micro VM that forgets everything when you close it. Pick Chromium or Firefox, turn the VPN on or off, and change the Proton country and city.",
+    "category": "Network",
+    "aliases": ["dispvm", "disposable", "sandbox", "browser vm"],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

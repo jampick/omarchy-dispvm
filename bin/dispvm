@@ -10,7 +10,7 @@
 #   dispvm build        build the three images (browser, open exit, VPN exit)
 #   dispvm settings     print the settings as JSON
 #   dispvm set KEY VAL  engine chromium|firefox, vpn true|false, provider NAME
-#   dispvm vpn providers|status|locations|select GROUP [ITEM]|restart|stop
+#   dispvm vpn providers|status|locations|select GROUP [ITEM]|restart|stop|import
 #
 # The VM has no network card that leads anywhere. Its web traffic goes through
 # one of two exits on an internal podman network: an open proxy that refuses
@@ -158,7 +158,7 @@ vpn_select() { # group [item]
     mkdir -p "$VPN_DIR"; chmod 700 "$VPN_DIR"
     local tmp out; tmp="$(umask 077; mktemp "$VPN_DIR/new.XXXX")"
     if ! out="$(DISPVM_WG_OUT="$tmp" provider "$prov" select "$@")"; then
-        rm -f "$tmp"; return 1
+        rm -f "$tmp"; echo "$out"; return 1
     fi
     [ -s "$tmp" ] || { rm -f "$tmp"; die "$prov wrote no WireGuard config"; }
     chmod 600 "$tmp"; mv "$tmp" "$VPN_CONF"
@@ -324,6 +324,7 @@ case "${1:-}" in
             locations) provider "$(setting provider)" locations ;;
             select) shift 2; vpn_select "${1:?dispvm vpn select GROUP [ITEM]}" "${2:-}" ;;
             restart) exit_down vpn; exit_up vpn; ping_shell ;;
+            import) exec "$HERE/providers/wireguard" import "${3:-}" ;;
             stop) exit_down vpn; ping_shell ;;
             *) die "dispvm vpn providers|status|locations|select|restart|stop" ;;
         esac ;;
