@@ -9,16 +9,19 @@
 #
 # where CONF holds one line, `output HEADLESS-1 resolution 1920x1080`.
 #
-#   test/look-panel.sh [--wait SECONDS] [--call 'js'] [--out file.png]
+#   test/look-panel.sh [--wait SECONDS] [--call 'js'] [--call-step N] [--out file.png]
 #
 # --call runs JavaScript with `w` bound to the widget once its status has
 # loaded, e.g. --call 'w.openPicker()' or --call 'w.picking = true; w.pickGroup = "CH"'.
+# It runs at step 2 (a step is half a second); --call-step runs it later, after
+# the first status has arrived, for example to put demo data in w.service.status.
 set -uo pipefail
 plugin=$(cd "$(dirname "$0")/.." && pwd)
-out="${TMPDIR:-/tmp}/dispvm-panel.png" wait=3 call=""
+out="${TMPDIR:-/tmp}/dispvm-panel.png" wait=3 call="" callstep=2
 while (( $# )); do case $1 in
   --out) out=$2; shift 2 ;; --wait) wait=$2; shift 2 ;; --call) call=$2; shift 2 ;;
-  *) echo "usage: $0 [--wait S] [--call JS] [--out file]" >&2; exit 2 ;;
+  --call-step) callstep=$2; shift 2 ;;
+  *) echo "usage: $0 [--wait S] [--call JS] [--call-step N] [--out file]" >&2; exit 2 ;;
 esac; done
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/config"
@@ -50,7 +53,7 @@ ShellRoot {
         var comp = Qt.createComponent($url)
         if (comp.status !== Component.Ready) { console.log("LOOK_ERROR " + comp.errorString()); Qt.quit(); return }
         root.w = comp.createObject(hidden, { moduleName: "preview" })
-      } else if (root.step === 2) {
+      } else if (root.step === $callstep) {
         var w = root.w
         $call
       } else if (root.step === 3) {

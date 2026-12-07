@@ -1,26 +1,120 @@
 # Disposable VM for Omarchy
 
 A bar widget and a key binding that open a browser inside a throwaway micro VM.
-The browser shows up as a normal window with a red border and a `[DISP]` title.
-Close the window and the VM is gone: no profile, no cookies, no history, no
-cache. Each launch can go out over the open web or through a VPN of its own,
-separate from whatever VPN the machine itself uses. Proton, any WireGuard config
-files and any OpenVPN config files work out of the box, and other VPNs can be
-added as a small provider program.
+The browser shows up as a normal window with a red border and a `[DISP 1234]`
+title (purple and `[DISP TOR 1234]` for Tor Browser). Close the window and the
+VM is gone: no profile, no cookies, no history, no cache. Each window can go
+out over the open web, through a VPN tunnel of its own, or through Tor, separate
+from whatever VPN the machine itself uses. Proton, WireGuard config files and
+OpenVPN config files work out of the box, and other VPNs can be added as a
+small provider program.
 
-Plugin id `jampick.dispvm`. Tested on Omarchy with Hyprland, podman 5, krun 1.31,
-libkrun 1.19 and waypipe 0.11.
+Plugin id `jampick.dispvm`. Tested on Omarchy with Hyprland 0.57, podman 6.2,
+krun 1.31, libkrun 1.19, waypipe 0.11 and Tor Browser 16.0.
+
+![The panel](preview.png)
+
+## Where the idea comes from: Qubes OS
+
+Disposable VMs, a coloured border for each trust level, and window titles the
+guest cannot fake all come from [Qubes OS](https://www.qubes-os.org/) and its
+[disposable VMs](https://www.qubes-os.org/doc/how-to-use-disposables/). I use
+Qubes' ideas because they are good ones, and I want to say so plainly.
+
+This plugin is a far lighter take on one Qubes feature, for a normal desktop.
+It is not a replacement for Qubes. In Qubes the desktop itself runs apart from
+everything else, and networking, USB and storage live in VMs of their own. Here
+the host stays the trusted base: if something escapes the micro VM, it lands
+on the machine you work on. If you need real compartmentalisation, use Qubes.
+
+## What it protects and what it does not
+
+I checked each line below against the code, or tested it as described.
+
+**What it gives you**
+
+- **Page code runs in its own VM.** `podman run --runtime=krun` starts the
+  browser in a KVM micro VM with its own Linux kernel, 4 GB of RAM and 4 vCPUs.
+  The browser runs as an unprivileged `web` user inside it.
+- **Nothing is kept.** The browser's home and runtime directory are in-memory
+  filesystems inside the VM, and the container is removed when the window
+  closes. VPN keys and configs for a window live in `$XDG_RUNTIME_DIR` and go
+  with it. The open exit keeps no access log and no cache.
+- **No way to your network.** Every VM gets a podman network of its own,
+  internal (no route anywhere) and isolated from every other podman network,
+  without podman's DNS. On it are only the VM, the relay for its window and
+  its exit. I checked from a container on such a network: no internet, no DNS,
+  no router, no tailnet, no other window's network, only the exit's port.
+- **The open exit** (squid) allows public addresses on ports 80 and 443 only. It
+  refuses RFC 1918, CGNAT and Tailscale (100.64/10), link-local, loopback and
+  multicast, so a page cannot reach your router, NAS or tailnet. Tested: the
+  router and 100.100.100.100 get 403, port 22 gets 403, example.com gets 200.
+- **VPN windows fail closed.** Through a VPN exit, everything goes into the
+  tunnel, names included (DNS is looked up inside the tunnel). A private
+  address means the VPN provider's side, never your LAN: I tried my router's
+  address through a Proton exit and got no answer. If a window's own exit
+  stops, that window has no network at all; I stopped one while two Proton
+  windows were open, and the other kept working.
+- **WebRTC cannot go around the proxy.** Chromium and Firefox are set to
+  proxied UDP only, and the VM has no route out for UDP anyway.
+- **A restricted Wayland connection.** The window comes back to your desktop
+  through waypipe with `--secctx`, so Hyprland treats it as sandboxed. I
+  listed what it is offered: no screen or window capture, no clipboard manager
+  protocol (it cannot watch the clipboard in the background), no list of your
+  other windows, no virtual keyboard or pointer, no input method, no overlays
+  (layer shell), no gamma or output control, no screen lock.
+- **A title the page cannot fake.** The `[DISP ...]` prefix is added on the
+  host by waypipe, and the border colour comes from it.
+- **Tor windows** use stock Tor Browser from torproject.org, checked against
+  the Tor Browser Developers signing key, with a tor of their own per window,
+  so two Tor windows never share circuits.
+
+**What it does not do**
+
+- **An escape from the VM reaches your machine.** A bug in KVM, libkrun or its
+  virtio devices lands in a process running as you inside a rootless podman
+  container, one more bug away from your account (and a KVM bug in the host
+  kernel goes straight to it). Qubes keeps the desktop itself in a separate VM
+  for this reason; this plugin does not.
+- **Malware already on the host** sees everything, the VM windows included.
+- **What you type or paste.** If you type a password into a phishing page in
+  the VM, it is gone the same as anywhere else.
+- **The clipboard while the window has focus.** Like any Wayland window, the VM
+  window can read the clipboard and the primary (middle-click) selection while
+  it has keyboard focus, and can set them. It can also ask to inhibit your
+  keyboard shortcuts and to lock the pointer (fullscreen games and remote
+  desktops do this), and it is told when you go idle.
+- **Tracking within a window.** One window is one fresh browser profile, so
+  sites can still fingerprint and track you for as long as it is open.
+  Chromium and Firefox here are not anonymous: that is Tor Browser's job,
+  and only the Tor windows are built for it.
+- **The VPN provider sees your traffic.** With Proton the tunnel is tied to your
+  Proton account. Each open Proton window counts as one device on your plan.
+- **Only HTTP and HTTPS.** The exits are proxies, so other protocols do not work.
+- **No GPU.** The VM renders in software. Video works but uses the CPU.
+- **Not audited.** Nobody but me has reviewed this.
+
+Tor windows have their own limits. Each one starts a tor with no saved state,
+so it picks new entry guards every time, where Tor Browser on its own keeps
+them for months. The VM has no tor control port, so Tor Browser's circuit
+display and "New Tor circuit for this site" do not work; closing the window
+and opening a new one gives you a new tor and a new browser. Tor Browser is
+only as new as the image: run `dispvm build` when it says it is out of date.
 
 ## What it does
 
 - **Launch** from a key (`dispvm launch`), from the bar (right click the icon),
   or from the panel (left click, then Enter on the first row).
-- **Browser**: Chromium (the default) or Firefox, both from Arch inside the VM.
-- **VPN per launch**: off means the open exit, on means the tunnel. The provider
-  is picked automatically (the first one that is set up) or by hand in the panel.
-- **Location**: with Proton, the countries your plan can use, the one in use
-  first, then that country's cities with their lowest load, plus "Fastest in
-  <country>". With config files, one entry per file, grouped by folder.
+- **Browser**: Chromium (the default) or Firefox, both from Arch inside the VM,
+  or Tor Browser.
+- **VPN per window**: off means the open exit, on means a tunnel. The provider
+  is picked automatically (the first one that is set up) or by hand in the
+  panel. With Tor Browser, on means tor reaches the Tor network through the VPN.
+- **Location**: "Random anywhere", "Random in <country>" (or in a folder of
+  configs), "Fastest in <country>" with Proton, or one city or config file. The
+  choice is saved, so random stays random: every launch picks again, skipping
+  servers above 90% load. Changing it only affects new windows. The panel's
+  running list shows where each window actually went.
 - **Provider options**: whatever the provider declares shows up as a row. Proton
   has one, NetShield, which defaults to the highest level (malware, ads and
   trackers blocked).
@@ -28,34 +122,32 @@ libkrun 1.19 and waypipe 0.11.
   shows how many are up.
 - **Theme**: Chromium takes the current Omarchy theme colour and light or dark
   mode at every launch. Firefox gets light or dark only (it has no policy for a
-  colour).
+  colour). Tor Browser gets neither, see below.
 
 ## How it is put together
 
 **The VM.** `podman run --runtime=krun` starts the browser image in a KVM micro
-VM with its own kernel, 4 GB of RAM and 4 vCPUs, in about a second. The browser
-runs as an unprivileged `web` user. Its home and runtime directory are tmpfs
-inside the guest, so nothing reaches disk.
+VM in about a second.
 
 **The window.** waypipe carries the browser's Wayland window out of the VM. The
-host side connects with `--secctx`, so Hyprland treats it as sandboxed and hides
-screen capture, clipboard managers and the virtual keyboard from it. It also
-adds the `[DISP 1234] ` or `[DISP VPN 1234] ` title prefix on the host, where the page
-cannot take it off, and `hypr/dispvm.lua` colours the border from that prefix. A
-small socat relay container bridges the VM's network to the waypipe socket and
-only accepts the VM's own address.
+host side connects with `--secctx` and adds the title prefix: `[DISP 1234] `,
+`[DISP VPN 1234] `, `[DISP TOR 1234] ` or `[DISP TOR VPN 1234] `.
+`hypr/dispvm.lua` colours the border from it. A small socat relay container on
+the VM's network bridges it to the waypipe socket and only accepts the VM's own
+address.
 
-**The network.** The VM sits on `dispvm-jail`, an internal podman network with
-no route anywhere. It has two ways out, both containers:
+**The network.** Each VM has its own internal network, `dispvm-net-<id>`, made
+at launch and removed with the window. Its exit is one of:
 
-| Exit | Address | What it does |
+| Exit | Container | What it does |
 |---|---|---|
-| open | `.3` | squid; any public site on ports 80 and 443. Refuses RFC 1918, CGNAT and Tailscale (100.64/10), link-local and loopback, so a page cannot reach your router, NAS or tailnet. Keeps no access log. |
-| vpn | `.4` | For WireGuard: wireproxy, a userspace tunnel exposed as an HTTP proxy, with no privileges and no change to the host's network. For OpenVPN: openvpn and tinyproxy in a container with its own tun device and a kill switch (below). Names resolve inside the tunnel either way. |
+| open | `dispvm-exit-web` | squid, shared by all open windows and joined to each window's network as it starts. Any public site on ports 80 and 443. Keeps no access log. |
+| VPN, one per window | `dispvm-exit-vpn-<id>` | For providers that make a new key for every tunnel (Proton). wireproxy, a userspace WireGuard tunnel exposed as an HTTP proxy, with no privileges and no change to the host's network. |
+| VPN, one per config file | `dispvm-exit-vpn-s<hash>` | A WireGuard or OpenVPN file has one key, and one key carries one tunnel, so windows that pick the same file share its exit. The panel says "shared with N other windows". It goes away when the last of them closes. OpenVPN runs in a container with its own tun device and a kill switch (below). |
+| Tor, one per window | `dispvm-exit-tor-<id>` | The tor daemon from Arch, SOCKS only, no control port, no saved state. With the VPN on, it sits on a second internal network with the window's VPN exit and reaches the Tor network only through it. |
 
-With the VPN on and the tunnel down, the VM has no network at all. I tested that
-with a WireGuard config pointing at a dead endpoint, and by stopping an OpenVPN
-test server mid-session: requests fail, nothing leaks out the open exit.
+Anything a launcher could not clean up (killed, or the machine slept through
+it) is removed at the next launch, or by `dispvm gc`.
 
 ## The browser template
 
@@ -91,6 +183,24 @@ added to either browser.
 To see what is in force, launch one and open `chrome://policy` (or
 `about:policies` in Firefox).
 
+### Tor Browser stays stock
+
+Tor Browser gets no theme colour, no dark mode, no policies and no extra flags.
+Its protection depends on looking exactly like every other Tor Browser, so
+anything I changed would make it stand out. It runs from a copy in the VM's
+in-memory home with `TOR_PROVIDER=none`, which tells it to use the SOCKS proxy
+it is given (the window's tor exit) and not to start or look for a tor of its
+own.
+
+`image/tor-browser/fetch.sh` downloads it from torproject.org when the image is
+built, never at launch. It fetches the Tor Browser Developers signing key by
+the Web Key Directory lookup torproject.org documents, refuses it unless its
+fingerprint is `EF6E 286D DA85 EA2A 4BA7 DE68 4E2C 6E87 9329 8290` (the one
+[torproject.org publishes](https://support.torproject.org/tbb/how-to-verify-signature/)),
+and refuses the download unless the signature is from that key. I tested a
+wrong fingerprint: the build stops. `--build-arg TOR_BROWSER_VERSION=16.0.3`
+pins a version; without it, the build takes the current release.
+
 ## VPN providers
 
 Each provider is a directory with a `provider` program in it that answers a
@@ -115,34 +225,32 @@ password. You have to be signed in with `protonvpn signin` once.
 - **Locations** come from the library's server list (`ServerList`), refreshed
   through the library when Proton marks it stale, filtered to servers your plan
   can use, without Secure Core and Tor servers.
-- **Keys**: the VM tunnel gets its own Ed25519 key pair, made by the library's
-  `VPNSecrets`. Proton signs its public half through
+- **One tunnel per window.** Every VPN window gets its own Ed25519 key pair,
+  made by the library's `VPNSecrets`. Proton signs its public half through
   `VPNSessionFetcher.fetch_certificate`, the same call the CLI uses for its own
   key, and `VPNPubkeyCredentials` checks the certificate matches. The WireGuard
-  private key is derived from it by the library. So the VM tunnel never shares a
-  key with your machine's Proton connection, and both can even use the same
-  server.
+  private key is derived from it by the library. So no window shares a key
+  with another, or with your machine's own Proton connection. Nothing is
+  written to `~/.config`: the config is in the window's runtime directory.
+- **Each open Proton window counts as one device on your Proton plan**, on top
+  of whatever else you have connected.
 - **NetShield** is a feature of the certificate, so it is passed to
   `fetch_certificate` as `Features(netshield=N)`: 0 off, 1 malware, 2 malware,
-  ads and trackers (the default here). Changing it in the panel gets a new key
-  and certificate and restarts only the VPN exit. Level 2 makes Proton's DNS at
-  10.2.0.1 answer "no such host" for ad domains; I checked `doubleclick.net`
-  and `pagead2.googlesyndication.com` through the exit at 0 (they answer) and
-  at 2 (they don't). A blocked page takes about 15 seconds to give up, since
-  wireproxy waits out the lookup.
-- **Config**: the fastest server in the chosen city (or country) becomes a
-  wireproxy config in `~/.config/dispvm/vpn/active/wg.conf`, mode 600. Only the
-  VPN exit container restarts; VMs already on the tunnel move with it.
-- **Renewal**: certificates last 7 days. Every VPN launch renews it when less
-  than a day is left. Offline with a still-valid certificate is fine.
+  ads and trackers (the default here). A change applies to the next window.
+  Level 2 makes Proton's DNS at 10.2.0.1 answer "no such host" for ad domains;
+  I checked `doubleclick.net` and `pagead2.googlesyndication.com` through the
+  exit at 0 (they answer) and at 2 (they don't). A blocked page takes about 15
+  seconds to give up, since wireproxy waits out the lookup.
+- **Servers**: the fastest server in the chosen city (or country), leaving out
+  any above 90% load when there are others.
+- **Certificates last 7 days.** A window open longer than that loses its tunnel
+  (and has no network, as above); open a new one.
 
 It never runs `protonvpn connect`, never touches NetworkManager, and leaves your
-whole-machine connection and kill switch alone. The VM tunnel counts as one more
-device connection on your Proton plan.
+whole-machine connection and kill switch alone.
 
-The key, its expiry and the NetShield level it was issued for live in
-`~/.config/dispvm/proton/credentials.json`, mode 600. Delete that file to get a
-new key on the next launch.
+Older versions kept one key in `~/.config/dispvm/proton/credentials.json`. It is
+no longer used, and you can delete it.
 
 ### WireGuard config files (any VPN)
 
@@ -172,7 +280,8 @@ and it asks for a name after. From a shell you can also pass paths directly:
 Files are copied mode 600 and never printed. When you pick one, only the keys
 wireproxy understands are copied into the tunnel config, so `PostUp` and the
 like never run. A config with no `DNS` line gets 9.9.9.9, reached through the
-tunnel.
+tunnel. Two windows on the same file share one tunnel; for a tunnel each,
+download a second config (a second key) from your VPN.
 
 ### OpenVPN config files
 
@@ -199,21 +308,24 @@ since a rootless container cannot drive the kernel module.
 
 ## Requirements
 
-- `podman`, `krun` and `libkrun` (`pacman -S podman krun`). KVM must be available
-  (`/dev/kvm`).
-- `waypipe` 0.10 or newer, for `--secctx` (`pacman -S waypipe`).
+- An x86_64 machine with KVM (`/dev/kvm`), which is virtualisation turned on in
+  the firmware settings.
+- `podman`, `krun` (with `libkrun`) and `waypipe` 0.10 or newer. `dispvm setup`
+  installs whichever of them is missing.
 - `jq` and `notify-send` (both part of Omarchy).
 - For Proton: `proton-vpn-cli`, signed in. Not needed for the other providers.
 - For OpenVPN: `/dev/net/tun` (there on any normal kernel).
-- About 3 GB of disk for the images.
+- About 3.5 GB of disk for the images.
 
-The panel says what is missing and offers to build the images.
+No Docker and no Docker account. Everything runs on podman, rootless, as you.
+The images are built on your machine from `archlinux` and `alpine` base images
+that podman pulls anonymously from Docker Hub.
 
 ## Install
 
 ```bash
-git clone <this repo> ~/.config/omarchy/plugins/jampick.dispvm
-~/.config/omarchy/plugins/jampick.dispvm/bin/dispvm build     # 5 to 10 minutes the first time
+git clone https://github.com/jampick/omarchy-dispvm ~/.config/omarchy/plugins/jampick.dispvm
+~/.config/omarchy/plugins/jampick.dispvm/bin/dispvm setup     # 5 to 10 minutes the first time
 
 omarchy-shell shell rescanPlugins
 omarchy plugin enable jampick.dispvm
@@ -222,7 +334,13 @@ omarchy bar put jampick.dispvm --section right
 
 The directory name must match the id in `manifest.json`.
 
-Red borders: add this line to `~/.config/hypr/hyprland.lua`:
+`dispvm setup` checks what is missing, installs `podman`, `krun` and `waypipe`
+with `sudo pacman -S --needed` (only the missing ones, and it asks for your
+password in the terminal), then builds the images with `dispvm build`. The
+panel's setup row runs the same thing in a terminal. If everything is already
+there it only builds.
+
+Borders: add this line to `~/.config/hypr/hyprland.lua`:
 
 ```lua
 dofile(os.getenv("HOME") .. "/.config/omarchy/plugins/jampick.dispvm/hypr/dispvm.lua")
@@ -237,19 +355,24 @@ o.bind("SUPER + CTRL + SHIFT + RETURN", "Disposable VM panel", { panel = "jampic
 
 Use `o.rebind` if the key is already taken. `dispvm launch` uses whatever the
 panel last set (browser, VPN on or off, location); `--vpn`, `--no-vpn` and
-`-e firefox` override it for one launch.
+`-e chromium|firefox|tor` override it for one launch.
 
 ## Uninstall
 
+Close the VM windows first, then:
+
 ```bash
 omarchy plugin disable jampick.dispvm
-podman rm -f dispvm-exit-open dispvm-exit-vpn
-podman network rm dispvm-jail dispvm-out
-podman rmi localhost/dispvm-browser localhost/dispvm-proxy localhost/dispvm-vpn localhost/dispvm-openvpn
+podman rm -f $(podman ps -aq --filter label=org.omarchy.plugin=jampick.dispvm)
+podman network rm $(podman network ls -q --filter label=org.omarchy.plugin=jampick.dispvm)
+podman rmi localhost/dispvm-browser localhost/dispvm-tor-browser localhost/dispvm-proxy \
+    localhost/dispvm-vpn localhost/dispvm-openvpn localhost/dispvm-tor
 rm -rf ~/.config/dispvm ~/.config/omarchy/plugins/jampick.dispvm
 ```
 
-Then remove the binding and the `dofile` line if you added them.
+Then remove the binding and the `dofile` line if you added them. `dispvm
+setup` installed podman, krun and waypipe as normal packages; remove them with
+pacman if nothing else uses them.
 
 ## Panel keys
 
@@ -265,38 +388,42 @@ click refreshes.
 ## Command line
 
 ```
-dispvm launch [--vpn|--no-vpn] [-e chromium|firefox] [URL]
-dispvm list | stop ID|all | status | doctor | theme
+dispvm launch [--vpn|--no-vpn] [-e chromium|firefox|tor] [URL]
+dispvm list | stop ID|all | status | doctor | theme | gc
+dispvm setup | build
 dispvm settings | set engine|vpn|provider|ramMib|cpus VALUE
-dispvm vpn providers [--fresh] | status | locations | select GROUP [ITEM]
-dispvm vpn option KEY VALUE | restart | stop | import [ARGS]
-dispvm build
+dispvm vpn providers [--fresh] | status | locations | pick
+dispvm vpn select --random | GROUP --random | GROUP | GROUP ITEM
+dispvm vpn option KEY VALUE | import [ARGS]
 ```
 
-Settings live in `~/.config/dispvm/settings.json`. Started without a terminal,
-the launcher logs to `$XDG_RUNTIME_DIR/dispvm.log` and shows a notification if
-it fails.
+`dispvm vpn pick` prints where the next launch would go. Settings live in
+`~/.config/dispvm/settings.json`. Started without a terminal, the launcher logs
+to `$XDG_RUNTIME_DIR/dispvm.log` and shows a notification if it fails.
 
 ## Nothing unbounded reaches the shell
 
 A provider can be any program, its location list can come from a VPN service
-over the network, and the bar's shell process is long-lived. Every command the panel runs goes
-through `bin/dispvm-run`, which caps stdout and stderr at 64 KiB (256 KiB for
-providers) in a separate process. `Model.js` then checks every field's type and
-size before anything is shown, and all text is drawn as plain text, so a
-server name shaped like markup stays text.
+over the network, and the bar's shell process is long-lived. Every command the
+panel runs goes through `bin/dispvm-run`, which caps stdout and stderr at 64 KiB
+(256 KiB for providers) in a separate process. `Model.js` then checks every
+field's type and size before anything is shown, and all text is drawn as plain
+text, so a server name shaped like markup stays text.
 
 ## Tests
 
 ```bash
 node test/model.test.js     # parsing and bounds, with real Proton output in test/fixtures
-bash test/run.test.sh       # output cap, settings, theme, input checks, provider choice and options, WireGuard and OpenVPN providers
+bash test/run.test.sh       # output cap, settings, locations and random picks, setup, providers
 ```
 
 `run.test.sh` puts a fake `podman` first on `PATH`, so it can never touch real
 containers, and a fake Proton provider that is never signed in, so it gives the
-same answers on a machine with or without Proton. `test/look-panel.sh` draws the panel's content for a screenshot;
-run it inside a headless compositor (instructions at the top of the file).
+same answers on a machine with or without Proton. The setup test runs with a
+fake `sudo` and `pacman` and checks that only the missing packages are asked
+for, and nothing without a terminal. `test/look-panel.sh` draws the panel's
+content for a screenshot; run it inside a headless compositor (instructions at
+the top of the file). That is where `preview.png` comes from.
 
 ## Layout
 
@@ -306,25 +433,31 @@ Panel.qml             bar button, panel, cursor model, rows
 Service.qml           runs bin/dispvm, keeps the last good status
 Model.js              pure parsing and formatting (Node-testable)
 i18n/en.json          strings
-bin/dispvm            launcher, exits, settings, provider dispatch
+bin/dispvm            launcher, networks, exits, settings, provider dispatch, setup
 bin/dispvm-run        output cap between commands and the shell
 providers/README.md   the provider contract
 providers/proton/     Proton through its installed library
 providers/wireguard/  WireGuard config files
 providers/openvpn/    OpenVPN config files
 image/browser/        browser image, start script, Chromium and Firefox policies
+image/tor-browser/    Tor Browser from torproject.org, signature checked
 image/proxy/          open exit (squid) and the window relay (socat)
 image/vpn/            VPN exit for WireGuard (wireproxy)
 image/openvpn/        VPN exit for OpenVPN (openvpn, tinyproxy, nftables)
+image/tor/            tor exit (tor)
 hypr/dispvm.lua       border colours
-prototype/            the first version this grew from
 ```
+
+The first version of this was a set of scripts with a different layout. It is
+in the git history (the first commit) and no longer in the tree.
 
 ## Not done yet
 
 - Only English strings so far.
 - There is no "kept profile" mode. The prototype had one (`[KEEP name]`, blue
   border); this plugin is disposable only.
-- The bar widget has been checked with `omarchy agent look plugin` and the
-  panel with `test/look-panel.sh`, and I have used the launcher, but the plugin
-  has not yet been put on my own bar.
+- Tor windows start a fresh tor every time and so pick new entry guards each
+  time. Keeping guards between windows would mean keeping state, which this
+  plugin avoids; I have not settled how to do it well.
+- Proton certificates are not renewed inside an open window.
+- It has been on my own bar since December 2026, but nobody else has used it yet.

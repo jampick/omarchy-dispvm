@@ -47,7 +47,7 @@ Environment it gets:
 ### describe
 
 ```json
-{"contract": 1, "name": "Proton VPN", "order": 10, "exit": "wireguard", "fastest": true,
+{"contract": 1, "name": "Proton VPN", "order": 10, "exit": "wireguard", "fastest": true, "tunnel": "per-window",
  "import": {"label": "Add WireGuard configs"},
  "options": [{"key": "netshield", "label": "NetShield", "help": "Proton's DNS filter inside the tunnel.",
               "type": "choice", "default": "2",
@@ -60,6 +60,10 @@ Environment it gets:
 - `exit`: `wireguard` or `openvpn`, which exit container runs the tunnel.
 - `fastest`: the picker offers "Fastest in <group>" (a `select` with only the
   group).
+- `tunnel`: `per-window` if every `select` makes a new key, so every window can
+  have a tunnel of its own (Proton). Anything else, or leaving it out, means
+  `per-location`: one config carries one tunnel, and windows that pick the same
+  location share one exit, which goes away with the last of them.
 - `import`: leave it out if there is nothing to import. If it is there, the
   panel shows a row with that label which runs `provider import` in a terminal.
 - `options`: settings the panel draws as rows, one per option. Only
@@ -84,10 +88,16 @@ other. Keep it fast; the result is cached for 30 seconds.
 ```
 
 Groups are countries, or folders of configs. `load` is optional (0 to 100).
+"Random anywhere" and "Random in <group>" are picked by `bin/dispvm` from this
+list at every launch: any item (or a group with no items), leaving out those
+with a `load` above 90.
 
 ### select GROUP [ITEM]
 
-Write the tunnel config into `$DISPVM_EXIT_DIR`, mode 600:
+Called at launch, for the window's own tunnel (or the first window on a
+shared one). Write the tunnel config into `$DISPVM_EXIT_DIR`, mode 600. That
+directory is in `$XDG_RUNTIME_DIR` and is removed when the tunnel goes, so
+there is no need to keep a copy anywhere else:
 
 - WireGuard exit: `wg.conf`, in the form wireproxy reads (`[Interface]` with
   `PrivateKey`, `Address`, `DNS`; `[Peer]` with `PublicKey`, `Endpoint`,
@@ -96,18 +106,18 @@ Write the tunnel config into `$DISPVM_EXIT_DIR`, mode 600:
   (username, then password, one per line) if the config has `auth-user-pass`.
 
 Print `{"ok": true, "label": "Stockholm, Sweden", "server": "SE#12"}`. The label
-is what the panel shows as the location. On failure print `{"ok": false,
-"reason": "...", "message": "..."}` and exit non-zero; the tunnel in use is left
-as it was.
+is what the panel shows as the location of that window. On failure print
+`{"ok": false, "reason": "...", "message": "..."}` and exit non-zero; the
+launch stops and no window opens.
 
 ### refresh
 
-Called before each VPN launch and after an option changes, with
-`DISPVM_EXIT_DIR` holding the config `select` wrote. Renew whatever needs it
-(Proton renews its certificate here, and fetches a new one when the NetShield
-level changed). Print `{"ok": true, "changed": true}` if you rewrote the config,
-and only the VPN exit restarts. A provider that cannot reach its service but
-still holds a working config should say ok.
+Called when another window joins a shared (`per-location`) exit, with
+`DISPVM_EXIT_DIR` holding the config `select` wrote. Renew whatever needs it.
+Print `{"ok": true, "changed": true}` if you rewrote the config, and that exit
+restarts. A provider that cannot reach its service but still holds a working
+config should say ok. Options (`DISPVM_OPT_*`) apply to the next `select`; an
+open window keeps the tunnel it has.
 
 ### import (optional)
 
@@ -116,6 +126,10 @@ you need. Never echo a secret back: read passwords with `read -s`, and turn
 echo off before reading a pasted config.
 
 ## What the exits do with your config
+
+Every VM has an internal podman network of its own with nothing on it but the
+VM, its window relay and its exit, so an exit is only reachable from the
+windows that use it.
 
 The WireGuard exit is wireproxy, rootless, with no change to the host network.
 The WireGuard provider copies only the keys wireproxy understands, so a
