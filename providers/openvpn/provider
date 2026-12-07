@@ -81,7 +81,7 @@ import_path() {
 
 case "${1:-}" in
     describe)
-        jq -cn '{contract: 1, name: "OpenVPN config files", order: 30, exit: "openvpn", fastest: false,
+        jq -cn '{contract: 1, name: "OpenVPN config files", order: 30, exit: "openvpn", fastest: false, tunnel: "per-location",
                  import: {label: "Add OpenVPN configs"}, options: []}' ;;
     status)
         podman image exists "$IMAGE" 2>/dev/null || fail no-image "the OpenVPN exit image is not built (dispvm build)" 0

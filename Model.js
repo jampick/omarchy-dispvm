@@ -14,6 +14,9 @@ var MAX_NAME = 64
 var MAX_PROVIDERS = 16
 var MAX_OPTIONS = 8
 var MAX_CHOICES = 12
+var ENGINES = ["chromium", "firefox", "tor"]
+var NETS = ["open", "vpn", "tor", "tor-vpn"]
+var LOCATION_MODES = ["random", "group", "fastest", "item"]
 
 function _json(text) {
   try { return JSON.parse(String(text || "")) } catch (e) { return null }
@@ -36,11 +39,10 @@ function emptyStatus() {
   return {
     valid: false,
     settings: { engine: "chromium", vpn: false, provider: "auto", providerOptions: {} },
-    doctor: { podman: false, krun: false, waypipe: false, secctx: false, images: false, tun: false, ready: false },
+    doctor: { podman: false, krun: false, waypipe: false, secctx: false, images: false, tun: false, kvm: false, tor: false, ready: false },
     providers: [],
     provider: "",
-    vpn: null,
-    tunnelUp: false,
+    location: null,
     vms: [],
     theme: { color: "", scheme: "dark" }
   }
@@ -54,7 +56,7 @@ function parseStatus(text) {
   s.valid = true
 
   var set = raw.settings || {}
-  s.settings.engine = set.engine === "firefox" ? "firefox" : "chromium"
+  s.settings.engine = ENGINES.indexOf(set.engine) !== -1 ? set.engine : "chromium"
   s.settings.vpn = set.vpn === true
   s.settings.provider = /^[a-z0-9-]{1,32}$/.test(String(set.provider || "")) ? set.provider : "auto"
   var po = set.providerOptions && typeof set.providerOptions === "object" ? set.providerOptions : {}
@@ -74,16 +76,7 @@ function parseStatus(text) {
   var doc = raw.doctor || {}
   for (var k in s.doctor) s.doctor[k] = doc[k] === true
 
-  if (raw.vpn && typeof raw.vpn === "object") {
-    s.vpn = {
-      provider: _str(raw.vpn.provider, 32),
-      group: _str(raw.vpn.group, MAX_NAME),
-      item: _str(raw.vpn.item, MAX_NAME),
-      label: _str(raw.vpn.label, MAX_NAME * 2),
-      server: _str(raw.vpn.server, MAX_NAME)
-    }
-  }
-  s.tunnelUp = raw.tunnelUp === true
+  s.location = parseLocation(raw.location)
 
   var vms = raw.vms instanceof Array ? raw.vms : []
   for (var i = 0; i < vms.length && s.vms.length < MAX_VMS; i++) {
@@ -91,17 +84,52 @@ function parseStatus(text) {
     if (!/^[0-9a-f]{8}$/.test(String(v.id || ""))) continue
     s.vms.push({
       id: v.id,
-      net: v.net === "vpn" ? "vpn" : "open",
-      engine: v.engine === "firefox" ? "firefox" : "chromium",
+      net: NETS.indexOf(v.net) !== -1 ? v.net : "open",
+      engine: ENGINES.indexOf(v.engine) !== -1 ? v.engine : "chromium",
       num: /^[0-9]{4}$/.test(String(v.num || "")) ? String(v.num) : "",
-      started: _int(v.started, 0, 4102444800, 0)
+      location: _str(v.location, MAX_NAME * 2),
+      exit: /^dispvm-exit-[a-z0-9-]{1,40}$/.test(String(v.exit || "")) ? v.exit : "",
+      started: _int(v.started, 0, 4102444800, 0),
+      sharedWith: 0
     })
+  }
+  // A VPN exit that more than one window uses: a config file carries one
+  // tunnel, so windows on the same file share it.
+  for (var a = 0; a < s.vms.length; a++) {
+    if (s.vms[a].exit.indexOf("dispvm-exit-vpn-") !== 0) continue
+    for (var b = 0; b < s.vms.length; b++) if (a !== b && s.vms[b].exit === s.vms[a].exit) s.vms[a].sharedWith++
   }
 
   var th = raw.theme || {}
   s.theme.color = /^#[0-9a-fA-F]{6}$/.test(String(th.color || "")) ? th.color : ""
   s.theme.scheme = th.scheme === "light" ? "light" : "dark"
   return s
+}
+
+// The saved location choice: random anywhere, random in a group, the
+// provider's fastest in a group, or one item. Null when nothing is chosen.
+function parseLocation(raw) {
+  if (!raw || typeof raw !== "object" || LOCATION_MODES.indexOf(raw.mode) === -1) return null
+  var l = {
+    provider: /^[a-z0-9-]{1,32}$/.test(String(raw.provider || "")) ? raw.provider : "",
+    mode: raw.mode,
+    group: _str(raw.group, MAX_NAME),
+    item: _str(raw.item, MAX_NAME),
+    groupName: _str(raw.groupName, MAX_NAME),
+    itemName: _str(raw.itemName, MAX_NAME),
+    label: _str(raw.label, MAX_NAME * 2)
+  }
+  if (l.mode !== "random" && l.group === "") return null
+  if (l.mode === "item" && l.item === "") return null
+  return l
+}
+
+// Whether a picker row is the saved choice.
+function isChosen(location, providerId, mode, group, item) {
+  if (!location || location.provider !== providerId || location.mode !== mode) return false
+  if (mode === "random") return true
+  if (location.group !== group) return false
+  return mode !== "item" || location.item === item
 }
 
 // One entry of `dispvm vpn providers`: the provider's describe output plus
@@ -140,6 +168,7 @@ function parseProvider(p) {
     message: _str(p.message, 200),
     exit: p.exit === "openvpn" ? "openvpn" : "wireguard",
     fastest: p.fastest === true,
+    tunnel: p.tunnel === "per-window" ? "per-window" : "per-location",
     importLabel: imp,
     options: options
   }
@@ -233,6 +262,7 @@ function setupNeeds(doctor) {
   if (!doctor.waypipe) needs.push("setup.waypipe")
   else if (!doctor.secctx) needs.push("setup.secctx")
   if (doctor.podman && !doctor.images) needs.push("setup.images")
+  if (doctor.kvm === false) needs.push("setup.kvm")
   return needs
 }
 
@@ -246,7 +276,7 @@ function reasonKey(reason) {
 function isKnownReason(reason) { return KNOWN_REASONS.indexOf(reason) !== -1 }
 
 if (typeof module !== "undefined") {
-  module.exports = { parseStatus: parseStatus, parseLocations: parseLocations, parseResult: parseResult,
+  module.exports = { parseLocation: parseLocation, isChosen: isChosen, parseStatus: parseStatus, parseLocations: parseLocations, parseResult: parseResult,
     filterGroups: filterGroups, minutesSince: minutesSince, setupNeeds: setupNeeds, reasonKey: reasonKey,
     emptyStatus: emptyStatus, parseProvider: parseProvider, optionValue: optionValue, optionLabel: optionLabel,
     nextChoice: nextChoice, findProvider: findProvider, isKnownReason: isKnownReason }

@@ -31,7 +31,8 @@ Item {
   readonly property var providers: status.providers
   readonly property string providerId: status.provider
   readonly property var provider: Model.findProvider(status, status.provider)
-  readonly property string vpnLabel: status.vpn && status.vpn.provider === status.provider ? status.vpn.label : ""
+  // The saved location choice for that provider, or null.
+  readonly property var location: status.location && status.location.provider === status.provider ? status.location : null
 
   property var locations: []
   property string locationsReason: ""
@@ -76,7 +77,11 @@ Item {
     setProc.running = true
   }
 
-  function cycleEngine() { setOption("engine", status.settings.engine === "chromium" ? "firefox" : "chromium") }
+  readonly property var engines: ["chromium", "firefox", "tor"]
+  function cycleEngine(step) {
+    var i = Math.max(0, engines.indexOf(status.settings.engine))
+    setOption("engine", engines[(i + (step < 0 ? engines.length - 1 : 1)) % engines.length])
+  }
   function toggleVpn() { setOption("vpn", !status.settings.vpn) }
   function cycleProvider(step) {
     if (providers.length < 2) return
@@ -111,11 +116,17 @@ Item {
     locationsProc.running = true
   }
 
-  function selectLocation(group, item) {
+  // mode: "random" (anywhere), "group" (random in group), "fastest" or "item".
+  // It is saved and applies to windows opened from now on.
+  function selectLocation(mode, group, item) {
     if (selectProc.running) return
     lastError = ""
     lastErrorMessage = ""
-    selectProc.command = [root.runner, root.dispvm, "vpn", "select", String(group), String(item || "")]
+    var args = mode === "random" ? ["--random"]
+      : mode === "group" ? [String(group), "--random"]
+      : mode === "fastest" ? [String(group)]
+      : [String(group), String(item)]
+    selectProc.command = [root.runner, root.dispvm, "vpn", "select"].concat(args)
     selectProc.running = true
   }
 
@@ -125,7 +136,9 @@ Item {
     var script = '"$@"; echo; read -rp "Done. Press Enter to close this window. "'
     Quickshell.execDetached(["xdg-terminal-exec", "--", "bash", "-c", script, "dispvm"].concat(args))
   }
-  function buildImages() { openTerminal([root.dispvm, "build"]) }
+  // Installs what is missing with sudo pacman, in the terminal so the password
+  // prompt is there to see, then builds the images.
+  function runSetup() { openTerminal([root.dispvm, "setup"]) }
   // The provider in use asks for what it needs (files, a paste, a password).
   function importForProvider() { openTerminal([root.dispvm, "vpn", "import"]) }
 

@@ -63,5 +63,28 @@
   "reason.no-image": "The OpenVPN exit image is not built yet (dispvm build).",
   "reason.no-tun": "/dev/net/tun is missing, so OpenVPN cannot make a tunnel.",
   "provider.none": "No VPN provider is installed.",
-  "provider.auto": "Chosen automatically: the first one that is set up"
+  "provider.auto": "Chosen automatically: the first one that is set up",
+  "engine.tor": "Tor Browser",
+  "engine.tor.detail": "Stock Tor Browser from torproject.org, with a tor of its own for this window.",
+  "net.tor": "Tor",
+  "net.tor-vpn": "Tor over VPN",
+  "launch.tor": "Through Tor",
+  "launch.torVpn": "Through Tor, over %1",
+  "option.vpn.tor.on": "On: tor reaches the Tor network only through the VPN.",
+  "option.vpn.tor.off": "Off: tor connects straight from this machine.",
+  "option.location.detail": "For new windows. Open ones keep theirs.",
+  "location.random": "Random anywhere",
+  "location.randomIn": "Random in %1",
+  "picker.random": "Random anywhere",
+  "picker.randomIn": "Random in %1",
+  "picker.randomDetail": "A new pick at every launch",
+  "tunnel.per-window": "Each VPN window gets its own tunnel, and counts as one device on your %1 plan while it is open.",
+  "tunnel.per-location": "Windows that pick the same config file share its tunnel.",
+  "vm.shared": {
+    "one": "shared with %1 other window",
+    "other": "shared with %1 other windows"
+  },
+  "setup.run": "Install what is missing and build",
+  "setup.kvm": "/dev/kvm is missing. Turn on virtualisation in the firmware settings.",
+  "setup.tor": "Tor Browser is not built yet."
 }

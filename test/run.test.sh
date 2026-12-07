@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests that need only bash, jq and coreutils: the output cap, the settings,
-# the theme colour, and the WireGuard file provider. No podman, no VM.
+# the theme colour, saved and random locations, setup, and the WireGuard and
+# OpenVPN file providers. No podman, no VM, no sudo: fakes stand in for them.
 here="$(cd "$(dirname "$0")/.." && pwd)"
 run="$here/bin/dispvm-run"; dispvm="$here/bin/dispvm"; wg="$here/providers/wireguard/provider"; ovpn="$here/providers/openvpn/provider"
 fail=0
@@ -14,7 +15,7 @@ theme="$HOME/.local/state/omarchy/current/theme"
 # never touch the real exits or VMs.
 export PATH="$tmp/bin:$PATH"; mkdir -p "$tmp/bin"
 printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/omarchy-shell"
-printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/podman"
+printf '#!/bin/sh\necho "$*" >> "%s"; exit 1\n' "$tmp/podman.log" > "$tmp/bin/podman"
 chmod +x "$tmp/bin/omarchy-shell" "$tmp/bin/podman"
 
 # --- output cap ---
@@ -45,10 +46,11 @@ eq 'default settings' "$("$dispvm" settings | jq -c '{engine, vpn, provider}')" 
 eq 'three providers, user one first in order' "$("$dispvm" vpn providers --fresh | jq -c 'map(.id)')" '["proton","wireguard","openvpn"]'
 eq 'user provider overrides the built-in one' "$("$dispvm" vpn providers | jq -r '.[0].name')" 'Fake Proton'
 eq 'nothing ready: auto picks one you can set up here' "$("$dispvm" status | jq -r .provider)" wireguard
-eq 'doctor says nothing about any VPN' "$("$dispvm" doctor | jq -c 'keys')" '["images","krun","podman","ready","secctx","tun","waypipe"]'
+eq 'doctor says nothing about any VPN' "$("$dispvm" doctor | jq -c 'keys')" '["images","krun","kvm","podman","ready","secctx","tor","tun","waypipe"]'
 "$dispvm" set engine firefox; "$dispvm" set vpn true
 eq 'set engine and vpn' "$("$dispvm" settings | jq -c '{engine, vpn}')" '{"engine":"firefox","vpn":true}'
 "$dispvm" set engine lynx 2>/dev/null; eq 'bad engine refused' "$?" 1
+"$dispvm" set engine tor; eq 'tor is an engine' "$("$dispvm" settings | jq -r .engine)" tor
 "$dispvm" set vpn yes 2>/dev/null; eq 'bad vpn refused' "$?" 1
 "$dispvm" set provider ../../bin 2>/dev/null; eq 'bad provider refused' "$?" 1
 "$dispvm" set provider wireguard; eq 'real provider accepted' "$("$dispvm" settings | jq -r .provider)" wireguard
@@ -93,16 +95,51 @@ DISPVM_EXIT_DIR="$tmp/ex" "$wg" select files home >/dev/null
 eq 'no DNS gets one, inside the tunnel' "$(grep -c '^DNS = 9.9.9.9' "$tmp/ex/wg.conf")" 1
 eq 'path in a name refused' "$(DISPVM_EXIT_DIR="$tmp/ex" "$wg" select files ../../etc | jq -r .reason)" usage
 eq 'auto picks the first ready provider' "$("$dispvm" status | jq -r .provider)" wireguard
-eq 'select through dispvm' "$("$dispvm" vpn select mullvad se-sto-wg-001 | jq -c '{provider, exit, label}')" '{"provider":"wireguard","exit":"wireguard","label":"Stockholm 1"}'
-eq 'active config is mode 600' "$(stat -c %a "$XDG_CONFIG_HOME/dispvm/vpn/active/wg.conf")" 600
+eq 'select saves the choice' "$("$dispvm" vpn select mullvad se-sto-wg-001 | jq -c '{provider, mode, label}')" '{"provider":"wireguard","mode":"item","label":"Stockholm 1, mullvad"}'
+eq 'the choice is a setting' "$("$dispvm" settings | jq -c '.locations.wireguard | {mode, group, item}')" '{"mode":"item","group":"mullvad","item":"se-sto-wg-001"}'
+eq 'and in the status' "$("$dispvm" status | jq -r .location.itemName)" 'Stockholm 1'
+eq 'the next launch goes there' "$("$dispvm" vpn pick | jq -c '{group, item}')" '{"group":"mullvad","item":"se-sto-wg-001"}'
 eq 'failed select keeps its reason' "$("$dispvm" vpn select files nope 2>/dev/null | jq -r .reason)" no-server
-eq 'and leaves the active location alone' "$(jq -r .label "$XDG_CONFIG_HOME/dispvm/vpn/active.json")" 'Stockholm 1'
+eq 'and leaves the saved choice alone' "$("$dispvm" settings | jq -r .locations.wireguard.item)" se-sto-wg-001
+"$dispvm" vpn select mullvad >/dev/null 2>&1; eq 'no fastest for config files' "$?" 1
+"$dispvm" vpn select airvpn --random >/dev/null
+eq 'random in a folder' "$("$dispvm" settings | jq -c '.locations.wireguard | {mode, group}')" '{"mode":"group","group":"airvpn"}'
+eq 'random in a folder stays in it' "$(for _ in $(seq 12); do "$dispvm" vpn pick | jq -r .group; done | sort -u)" airvpn
+"$dispvm" vpn select --random >/dev/null
+eq 'random anywhere is saved as random' "$("$dispvm" settings | jq -c .locations.wireguard)" '{"mode":"random"}'
+eq 'random anywhere reaches every config' "$(for _ in $(seq 40); do "$dispvm" vpn pick | jq -r '.group + "/" + .item'; done | sort -u | tr '\n' ' ')" 'airvpn/home airvpn/se-sto-wg-001 files/home mullvad/se-sto-wg-001 '
+
+# --- random skips busy servers ---
+mkdir -p "$XDG_CONFIG_HOME/dispvm/providers/busy"
+cat > "$XDG_CONFIG_HOME/dispvm/providers/busy/provider" <<'EOF2'
+#!/bin/sh
+case "$1" in
+  describe) echo '{"contract":1,"name":"Busy","order":5,"exit":"wireguard","fastest":true,"tunnel":"per-window"}' ;;
+  status) echo '{"ok":true,"ready":true}' ;;
+  locations) echo '{"ok":true,"groups":[{"id":"AA","name":"A","items":[{"id":"full","name":"Full","load":97},{"id":"calm","name":"Calm","load":20}]},{"id":"BB","name":"B","load":95,"items":[]},{"id":"CC","name":"C","items":[{"id":"x","name":"X"}]}]}' ;;
+  *) echo '{"ok":false,"reason":"usage"}'; exit 1 ;;
+esac
+EOF2
+chmod +x "$XDG_CONFIG_HOME/dispvm/providers/busy/provider"
+"$dispvm" set provider busy; "$dispvm" vpn select --random >/dev/null
+eq 'random never lands on a server above 90% load' "$(for _ in $(seq 40); do "$dispvm" vpn pick | jq -r '.group + "/" + .item'; done | sort -u | tr '\n' ' ')" 'AA/calm CC/x '
+"$dispvm" vpn select AA >/dev/null; eq 'fastest where the provider has it' "$("$dispvm" vpn pick | jq -c '{group, item}')" '{"group":"AA","item":""}'
+eq 'per-window tunnels are declared' "$("$dispvm" vpn providers | jq -r '.[] | select(.id == "busy") | .tunnel')" per-window
+rm -rf "$XDG_CONFIG_HOME/dispvm/providers/busy"; "$dispvm" set provider auto
+
+# --- the last pick from before locations were a setting ---
+old="$tmp/oldconf"; mkdir -p "$old/dispvm/vpn"
+echo '{"provider":"wireguard","exit":"wireguard","group":"mullvad","item":"se-sto-wg-001","label":"Stockholm 1"}' > "$old/dispvm/vpn/active.json"
+cp -r "$XDG_CONFIG_HOME/dispvm/wireguard" "$old/dispvm/"; echo '{"provider":"wireguard"}' > "$old/dispvm/settings.json"
+eq 'an old active.json becomes the saved choice' "$(XDG_CONFIG_HOME="$old" "$dispvm" status | jq -c '.location | {mode, item, itemName}')" '{"mode":"item","item":"se-sto-wg-001","itemName":"Stockholm 1"}'
 
 # --- provider options ---
 "$dispvm" set provider proton
 "$dispvm" vpn option netshield 7 >/dev/null 2>&1; eq 'undeclared option value refused' "$?" 1
 "$dispvm" vpn option colour 1 >/dev/null 2>&1; eq 'undeclared option refused' "$?" 1
+: > "$tmp/podman.log"
 eq 'declared option accepted' "$("$dispvm" vpn option netshield 0 | jq -c .)" '{"ok":true,"key":"netshield","value":"0"}'
+eq 'an option never restarts an exit' "$(grep -sE '^(run|rm|restart|start|stop)' "$tmp/podman.log" | wc -l)" 0
 eq 'option saved per provider' "$("$dispvm" settings | jq -c .providerOptions)" '{"proton":{"netshield":"0"}}'
 "$dispvm" set provider auto
 
@@ -118,6 +155,26 @@ out="$(DISPVM_EXIT_DIR="$tmp/ex" "$ovpn" select files a)"
 eq 'select with auth' "$(echo "$out" | jq -r .ok)" true
 eq 'the password is never printed' "$(echo "$out" | grep -c secret-pass)" 0
 eq 'auth.txt copied mode 600' "$(stat -c %a "$tmp/ex/auth.txt")" 600
+
+# --- setup: installs only what is missing, through sudo, in a terminal ---
+# A PATH with just what dispvm needs, plus fakes: podman (logs builds),
+# sudo (logs, then runs the command) and pacman (logs). No krun, no waypipe.
+min="$tmp/minbin"; mkdir -p "$min"
+for c in bash env jq md5sum cut sed grep date stat mkdir mktemp mv rm cat head tr id basename dirname readlink awk sort seq od chmod ls flock shuf printf sleep; do
+    p="$(command -v "$c")" && ln -sf "$p" "$min/$c"
+done
+cat > "$min/podman" <<EOF2
+#!/bin/sh
+echo "podman \$*" >> "$tmp/setup.log"; [ "\$1" = build ]
+EOF2
+printf '#!/bin/sh\necho "sudo $*" >> "%s"; exec "$@"\n' "$tmp/setup.log" > "$min/sudo"
+printf '#!/bin/sh\necho "pacman $*" >> "%s"\n' "$tmp/setup.log" > "$min/pacman"
+chmod +x "$min/podman" "$min/sudo" "$min/pacman"
+PATH="$min" "$min/bash" "$dispvm" setup </dev/null >/dev/null 2>&1; eq 'setup without a terminal refuses to ask for a password' "$?" 1
+eq 'and installs nothing' "$(grep -s pacman "$tmp/setup.log" | wc -l)" 0
+script -qec "env PATH='$min' bash '$dispvm' setup" /dev/null >/dev/null 2>&1
+eq 'setup installs what is missing with sudo pacman --needed' "$(grep '^sudo' "$tmp/setup.log")" 'sudo pacman -S --needed krun waypipe'
+eq 'then builds every image' "$(grep -c '^podman build' "$tmp/setup.log")" 6
 
 echo
 if [ "$fail" -eq 0 ]; then echo "ALL PASS"; else echo "$fail FAILED"; exit 1; fi

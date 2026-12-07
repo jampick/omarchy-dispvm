@@ -35,7 +35,8 @@ Panel {
   // Everything provider-specific comes from what the provider declares.
   readonly property var prov: svc.provider
   readonly property bool provReady: prov !== null && prov.ready
-  readonly property bool needsLocation: vpnOn && svc.vpnLabel === ""
+  readonly property bool torOn: st.settings.engine === "tor"
+  readonly property bool needsLocation: vpnOn && svc.location === null
 
   // Items inside the lazily built content, null until it first exists.
   readonly property Item filterField: panel.loadedContent ? panel.loadedContent.filterField : null
@@ -67,12 +68,23 @@ Panel {
     return message
   }
 
+  // The saved location as words: random ones say so, the rest by name.
+  function locationText(loc) {
+    if (!loc) return ""
+    if (loc.mode === "random") return strings.t("location.random")
+    if (loc.mode === "group") return strings.t("location.randomIn").arg(loc.groupName || loc.group)
+    if (loc.mode === "fastest") return strings.t("picker.fastest").arg(loc.groupName || loc.group)
+    return loc.label || loc.itemName || loc.item
+  }
+
   function mainRows() {
     var r = []
-    if (st.valid && svc.setupNeeds.length > 0) {
+    var torMissing = st.valid && torOn && st.doctor.images && !st.doctor.tor
+    if (st.valid && (svc.setupNeeds.length > 0 || torMissing)) {
       r.push({ kind: "header", text: strings.t("setup.title") })
       for (var s = 0; s < svc.setupNeeds.length; s++) r.push({ kind: "note", text: strings.t(svc.setupNeeds[s]) })
-      if (st.doctor.podman && !st.doctor.images) r.push({ kind: "build" })
+      if (torMissing) r.push({ kind: "note", text: strings.t("setup.tor") })
+      r.push({ kind: "setup" })
     }
     r.push({ kind: "launch" })
     r.push({ kind: "header", text: strings.t("section.options") })
@@ -88,6 +100,7 @@ Panel {
       if (provReady) {
         r.push({ kind: "location" })
         for (var o = 0; o < prov.options.length; o++) r.push({ kind: "provOption", option: prov.options[o] })
+        r.push({ kind: "note", text: prov.tunnel === "per-window" ? strings.t("tunnel.per-window").arg(prov.name) : strings.t("tunnel.per-location") })
       }
     }
     if (svc.lastError !== "") r.push({ kind: "error", text: reasonText(svc.lastError, svc.lastErrorMessage) })
@@ -108,19 +121,23 @@ Panel {
       return r
     }
     // A provider with one group (config files) goes straight to its items.
-    var group = pickedGroup || (svc.locations.length === 1 ? svc.locations[0] : null)
+    var single = svc.locations.length === 1
+    var group = pickedGroup || (single ? svc.locations[0] : null)
     if (group) {
-      if (pickedGroup && svc.locations.length > 1) r.push({ kind: "back" })
+      if (pickedGroup && !single) r.push({ kind: "back" })
+      if (single) r.push({ kind: "random" })
+      else r.push({ kind: "randomGroup", group: group })
       if (prov && prov.fastest) r.push({ kind: "fastest", group: group })
       for (var i = 0; i < group.items.length; i++) r.push({ kind: "item", group: group, item: group.items[i] })
       if (prov && prov.importLabel !== "") r.push({ kind: "addConfig" })
       return r
     }
+    if (query === "") r.push({ kind: "random" })
     // The country in use goes first, so changing city there is one step.
-    var current = st.vpn && st.vpn.provider === svc.providerId ? st.vpn.group : ""
+    var current = svc.location ? svc.location.group : ""
     for (var c = 0; c < filteredGroups.length; c++) if (filteredGroups[c].id === current) r.push({ kind: "group", group: filteredGroups[c] })
     for (var g = 0; g < filteredGroups.length; g++) if (filteredGroups[g].id !== current) r.push({ kind: "group", group: filteredGroups[g] })
-    if (r.length === 0) r.push({ kind: "note", text: strings.t("picker.none") })
+    if (filteredGroups.length === 0) r.push({ kind: "note", text: strings.t("picker.none") })
     if (prov && prov.importLabel !== "" && query === "") r.push({ kind: "addConfig" })
     return r
   }
@@ -147,7 +164,7 @@ Panel {
   }
 
   function launchNow() {
-    if (!svc.ready) return
+    if (!svc.ready || (torOn && !st.doctor.tor)) return
     if (needsLocation) { openPicker(); return }
     svc.launch()
   }
@@ -175,16 +192,16 @@ Panel {
     root.close()
   }
 
-  function choose(group, item) {
-    svc.selectLocation(group.id, item ? item.id : "")
+  function choose(mode, group, item) {
+    svc.selectLocation(mode, group ? group.id : "", item ? item.id : "")
   }
 
   function activate(row, dx) {
     if (!row) return
     switch (row.kind) {
-    case "build": svc.buildImages(); break
+    case "setup": svc.runSetup(); break
     case "launch": launchNow(); break
-    case "engine": svc.cycleEngine(); break
+    case "engine": svc.cycleEngine(dx === undefined ? 1 : dx); break
     case "vpn": svc.toggleVpn(); break
     case "provider": svc.cycleProvider(dx === undefined ? 1 : dx); break
     case "provOption":
@@ -198,10 +215,16 @@ Panel {
       cursor = 0
       Qt.callLater(function() { root.cursor = root.firstSelectable() })
       break
-    case "fastest": choose(row.group, null); break
-    case "item": choose(row.group, row.item); break
+    case "random": choose("random", null, null); break
+    case "randomGroup": choose("group", row.group, null); break
+    case "fastest": choose("fastest", row.group, null); break
+    case "item": choose("item", row.group, row.item); break
     case "addConfig": svc.importForProvider(); break
     }
+  }
+
+  function engineGlyph(engine) {
+    return engine === "firefox" ? "\u{F0239}" : engine === "tor" ? "\u{F371}" : "\u{F02AF}"
   }
 
   // What a row shows. Glyphs are Material Design icons from the Nerd Font.
@@ -211,22 +234,27 @@ Panel {
     case "header": v.label = row.text; break
     case "note": v.label = row.text; v.tone = "dim"; break
     case "error": v.label = row.text; v.tone = "urgent"; break
-    case "build": v.glyph = "\u{F05B7}"; v.label = strings.t("setup.build"); break
+    case "setup":
+      v.glyph = "\u{F05B7}"
+      v.label = strings.t(st.doctor.podman && st.doctor.krun && st.doctor.secctx ? "setup.build" : "setup.run")
+      break
     case "launch":
       v.glyph = svc.launching ? "\u{F14DE}" : "\u{F0415}"
       v.label = svc.launching ? strings.t("launching") : strings.t("launch")
-      v.detail = !vpnOn ? strings.t("launch.open")
-        : (svc.vpnLabel !== "" ? strings.t("launch.vpn").arg((prov ? prov.name + ", " : "") + svc.vpnLabel) : strings.t("launch.noLocation"))
+      var where = (prov ? prov.name + ", " : "") + locationText(svc.location)
+      if (torOn) v.detail = !vpnOn ? strings.t("launch.tor") : (svc.location ? strings.t("launch.torVpn").arg(where) : strings.t("launch.noLocation"))
+      else v.detail = !vpnOn ? strings.t("launch.open") : (svc.location ? strings.t("launch.vpn").arg(where) : strings.t("launch.noLocation"))
       break
     case "engine":
-      v.glyph = st.settings.engine === "firefox" ? "\u{F0239}" : "\u{F02AF}"
+      v.glyph = engineGlyph(st.settings.engine)
       v.label = strings.t("option.browser")
       v.value = strings.t("engine." + st.settings.engine)
+      v.detail = torOn ? strings.t("engine.tor.detail") : ""
       break
     case "vpn":
       v.glyph = vpnOn ? "\u{F099D}" : "\u{F059F}"
       v.label = strings.t("option.vpn")
-      v.detail = strings.t(vpnOn ? "option.vpn.on" : "option.vpn.off")
+      v.detail = strings.t(torOn ? (vpnOn ? "option.vpn.tor.on" : "option.vpn.tor.off") : (vpnOn ? "option.vpn.on" : "option.vpn.off"))
       v.toggle = true
       v.checked = vpnOn
       break
@@ -246,12 +274,16 @@ Panel {
     case "location":
       v.glyph = "\u{F0352}"
       v.label = strings.t("option.location")
-      v.value = svc.vpnLabel !== "" ? svc.vpnLabel : strings.t("option.location.none")
-      v.tone = svc.vpnLabel === "" ? "urgent" : "normal"
+      v.value = svc.location ? locationText(svc.location) : strings.t("option.location.none")
+      v.detail = svc.location ? strings.t("option.location.detail") : ""
+      v.tone = svc.location ? "normal" : "urgent"
       break
     case "vm":
-      v.glyph = row.vm.engine === "firefox" ? "\u{F0239}" : "\u{F02AF}"
+      v.glyph = engineGlyph(row.vm.engine)
       v.label = (row.vm.num ? row.vm.num + " · " : "") + strings.t("engine." + row.vm.engine) + " · " + strings.t("net." + row.vm.net)
+      // Where it really went: "random" is a new place every launch.
+      v.detail = row.vm.location
+      if (row.vm.sharedWith > 0) v.detail += (v.detail !== "" ? " · " : "") + strings.tn("vm.shared", row.vm.sharedWith).arg(Commons.I18n.formatNumber(row.vm.sharedWith))
       var m = Model.minutesSince(row.vm.started, root.now)
       v.value = m < 1 ? strings.t("vm.justNow") : strings.tn("vm.age", m).arg(Commons.I18n.formatNumber(m))
       v.action = "\u{F0156}"
@@ -262,15 +294,28 @@ Panel {
       v.label = row.group.name
       v.value = row.group.items.length > 0 ? Commons.I18n.formatNumber(row.group.items.length) + " " + (Commons.I18n.rightToLeft ? "\u{F0141}" : "\u{F0142}") : ""
       break
+    case "random":
+      v.glyph = "\u{F049D}"
+      v.label = strings.t("picker.random")
+      v.detail = strings.t("picker.randomDetail")
+      if (Model.isChosen(svc.location, svc.providerId, "random")) v.action = "\u{F012C}"
+      break
+    case "randomGroup":
+      v.glyph = "\u{F049D}"
+      v.label = strings.t("picker.randomIn").arg(row.group.name)
+      v.detail = strings.t("picker.randomDetail")
+      if (Model.isChosen(svc.location, svc.providerId, "group", row.group.id)) v.action = "\u{F012C}"
+      break
     case "fastest":
       v.glyph = "\u{F14DE}"
       v.label = strings.t("picker.fastest").arg(row.group.name)
+      if (Model.isChosen(svc.location, svc.providerId, "fastest", row.group.id)) v.action = "\u{F012C}"
       break
     case "item":
       v.glyph = "\u{F0352}"
       v.label = row.item.name
       v.value = row.item.load >= 0 ? strings.t("picker.load").arg(Commons.I18n.formatNumber(row.item.load)) : ""
-      if (svc.status.vpn && svc.status.vpn.group === row.group.id && svc.status.vpn.item === row.item.id) v.action = "\u{F012C}"
+      if (Model.isChosen(svc.location, svc.providerId, "item", row.group.id, row.item.id)) v.action = "\u{F012C}"
       break
     case "addConfig": v.glyph = "\u{F0415}"; v.label = prov ? prov.importLabel : ""; break
     }
@@ -372,7 +417,7 @@ Panel {
         }
         if (t === "n" || t === "N") root.launchNow()
         else if (t === "v" || t === "V") svc.toggleVpn()
-        else if (t === "b" || t === "B") svc.cycleEngine()
+        else if (t === "b" || t === "B") svc.cycleEngine(1)
         else if (t === "p" || t === "P") root.openPicker()
         else if (t === "r" || t === "R") svc.refresh()
       }

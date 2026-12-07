@@ -4,8 +4,8 @@
     provider describe               what this provider is and its options
     provider status                 ready or not, and why
     provider locations              countries and cities the account can use
-    provider select COUNTRY [CITY]  write wg.conf into $DISPVM_EXIT_DIR
-    provider refresh                renew the certificate; new key if NetShield changed
+    provider select COUNTRY [CITY]  a new key and wg.conf in $DISPVM_EXIT_DIR
+    provider refresh                nothing to do: every window has its own key
 
 Option: DISPVM_OPT_NETSHIELD = 0 (off), 1 (malware), 2 (malware, ads and
 trackers; the default).
@@ -16,26 +16,23 @@ Proton VPN CLI holds in the keyring. Whoever is signed in to that CLI is the
 account it uses. It never sees a password, and it does not touch the machine's
 own Proton connection, kill switch or NetworkManager.
 
-The VM's tunnel gets its own key: a fresh Ed25519 key pair, generated here,
-whose public half Proton signs with a certificate through the same library call
-the CLI uses for itself (VPNSessionFetcher.fetch_certificate), with the
-NetShield level as a certificate feature. The WireGuard private key is derived
-from it by the library, so the VM tunnel and the machine tunnel never share a
-key. The key, its expiry and its NetShield level live in
-$DISPVM_CONFIG_DIR/proton/credentials.json, mode 600. Nothing secret is printed.
+Every select makes a fresh Ed25519 key pair, here, whose public half Proton
+signs with a certificate through the same library call the CLI uses for itself
+(VPNSessionFetcher.fetch_certificate), with the NetShield level as a
+certificate feature. The WireGuard private key is derived from it by the
+library. So every VM window has its own key and its own tunnel, none shared
+with the machine's own Proton connection. Nothing is saved: the config goes
+into $DISPVM_EXIT_DIR, which is in the runtime directory and goes away with
+the window. Nothing secret is printed.
 """
 import asyncio
 import json
 import os
 import re
 import sys
-import time
 
-CONF_DIR = os.environ.get("DISPVM_CONFIG_DIR") or os.path.join(
-    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "dispvm")
-CRED_FILE = os.path.join(CONF_DIR, "proton", "credentials.json")
-# Renew when less than this is left. Proton's certificates last 7 days.
-RENEW_BEFORE_S = 24 * 3600
+# Servers busier than this are skipped when there is a choice.
+MAX_LOAD = 90
 DEFAULT_WG_PORT = 51820
 IPV4 = re.compile(r"^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$")
 WG_KEY = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
@@ -48,6 +45,7 @@ DESCRIBE = {
     "order": 10,
     "exit": "wireguard",
     "fastest": True,
+    "tunnel": "per-window",
     "options": [{
         "key": "netshield",
         "label": "NetShield",
@@ -135,53 +133,23 @@ def country_name(code, fallback):
     return fallback or code
 
 
-# --- credentials -------------------------------------------------------------
+# --- keys ---------------------------------------------------------------------
 
-def read_creds():
-    try:
-        with open(CRED_FILE) as f:
-            data = json.load(f)
-        if isinstance(data.get("ed25519_privatekey"), str) and isinstance(data.get("expires"), (int, float)):
-            return data
-    except (OSError, ValueError):
-        pass
-    return None
-
-
-def write_creds(data):
-    os.makedirs(os.path.dirname(CRED_FILE), mode=0o700, exist_ok=True)
-    tmp = CRED_FILE + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f)
-    os.replace(tmp, CRED_FILE)
-
-
-async def credentials(s):
-    """Return (VPNSecrets, new_key). Renews the certificate when it runs out
-    soon. A different NetShield level gets a new key pair as well as a new
-    certificate, so no server keeps applying the old level to a known key."""
+async def new_key(s):
+    """A fresh key pair with a certificate for it, at the NetShield level set
+    now. Proton's certificates last 7 days."""
     from proton.vpn.session.credentials import VPNSecrets, VPNPubkeyCredentials
     from proton.vpn.session.fetcher import VPNSessionFetcher
     from proton.vpn.core.settings.features import Features
-    level = netshield()
-    data = read_creds()
-    same_level = bool(data) and data.get("netshield") == level
-    if data and same_level and data["expires"] - time.time() > RENEW_BEFORE_S:
-        return VPNSecrets(ed25519_privatekey=data["ed25519_privatekey"]), False
-    secrets = VPNSecrets(ed25519_privatekey=data["ed25519_privatekey"]) if same_level else VPNSecrets()
+    secrets = VPNSecrets()
     try:
         cert = await VPNSessionFetcher(s).fetch_certificate(
-            client_public_key=secrets.ed25519_pk_pem, features=Features.from_dict({"netshield": level}))
+            client_public_key=secrets.ed25519_pk_pem, features=Features.from_dict({"netshield": netshield()}))
         # Refuses a certificate that was not issued for this key.
         VPNPubkeyCredentials(cert, secrets, strict=True)
     except Exception as e:
-        if same_level and data["expires"] - time.time() > 300:
-            return secrets, False  # offline, but the old certificate still works
         fail("certificate", f"could not get a VPN certificate from Proton ({type(e).__name__})")
-    write_creds({"ed25519_privatekey": secrets.ed25519_privatekey, "expires": int(cert.ExpirationTime),
-                 "netshield": level})
-    return secrets, not same_level
+    return secrets
 
 
 def write_private(path, text):
@@ -201,10 +169,7 @@ def exit_dir():
 
 def cmd_status():
     s = session(code=0)
-    acct = s.vpn_account
-    creds = read_creds()
-    out({"ok": True, "ready": True, "tier": acct.max_tier,
-         "certificateExpires": int(creds["expires"]) if creds else 0})
+    out({"ok": True, "ready": True, "tier": s.vpn_account.max_tier})
 
 
 async def cmd_locations():
@@ -264,6 +229,7 @@ async def cmd_select(country, city):
     pool = [x for x in pool if any(p.enabled for p in x.physical_servers)]
     if not pool:
         fail("no-server", f"no server this plan can use in {city + ', ' if city else ''}{country}")
+    pool = [x for x in pool if x.load <= MAX_LOAD] or pool
     best = min(pool, key=lambda x: x.score)
     phys = best.get_random_physical_server()
     if not IPV4.match(phys.entry_ip or "") or not WG_KEY.match(phys.x25519_pk or ""):
@@ -275,29 +241,17 @@ async def cmd_select(country, city):
             port = int(udp[0])
     except Exception:
         pass
-    secrets, _ = await credentials(s)
+    secrets = await new_key(s)
     write_private(os.path.join(dest, "wg.conf"), wg_conf(secrets.wireguard_privatekey, phys.x25519_pk, f"{phys.entry_ip}:{port}"))
     name = country_name(country, best.exit_country_name)
     label = f"{best.city}, {name}" if best.city else name
     out({"ok": True, "label": label, "server": best.name, "load": best.load})
 
 
-async def cmd_refresh():
-    d = exit_dir()
-    s = session()
-    secrets, new_key = await credentials(s)
-    if not new_key:
-        out({"ok": True, "changed": False})
-    # Same server, new key: rewrite only the PrivateKey line.
-    path = os.path.join(d, "wg.conf")
-    try:
-        with open(path) as f:
-            lines = f.read().splitlines()
-    except OSError:
-        fail("usage", "no wg.conf to refresh; pick the location again")
-    lines = [f"PrivateKey = {secrets.wireguard_privatekey}" if re.match(r"^\s*PrivateKey\s*=", l) else l for l in lines]
-    write_private(path, "\n".join(lines) + "\n")
-    out({"ok": True, "changed": True})
+def cmd_refresh():
+    # Each window's tunnel has its own key and certificate, made at select
+    # and gone with the window, so there is nothing to renew.
+    out({"ok": True, "changed": False})
 
 
 def main(argv):
@@ -311,7 +265,7 @@ def main(argv):
     elif cmd == "select" and len(argv) >= 3:
         asyncio.run(cmd_select(argv[2], argv[3] if len(argv) > 3 else ""))
     elif cmd == "refresh":
-        asyncio.run(cmd_refresh())
+        cmd_refresh()
     else:
         fail("usage", "provider describe|status|locations|select COUNTRY [CITY]|refresh", 2)
 

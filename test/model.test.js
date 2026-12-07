@@ -17,7 +17,27 @@ eq('status.engine', st.settings.engine, 'chromium')
 eq('status.provider setting', st.settings.provider, 'auto')
 eq('status.provider in use', st.provider, 'wireguard')
 eq('status.ready', st.doctor.ready, true)
-eq('status.vpn.label', st.vpn.label, 'Stockholm 1')
+eq('saved location', [st.location.provider, st.location.mode, st.location.item, st.location.label], ['wireguard', 'item', 'se-sto-wg-001', 'Stockholm 1, mullvad'])
+eq('engine tor is kept', M.parseStatus(JSON.stringify({ settings: { engine: 'tor' } })).settings.engine, 'tor')
+eq('unknown engine is chromium', M.parseStatus(JSON.stringify({ settings: { engine: 'lynx' } })).settings.engine, 'chromium')
+
+// --- locations as a setting ---
+eq('random needs no group', M.parseLocation({ mode: 'random' }).mode, 'random')
+eq('group mode needs a group', M.parseLocation({ mode: 'group' }), null)
+eq('item mode needs an item', M.parseLocation({ mode: 'item', group: 'SE' }), null)
+eq('unknown mode dropped', M.parseLocation({ mode: 'nearest', group: 'SE' }), null)
+const rnd = M.parseLocation({ provider: 'proton', mode: 'group', group: 'CH', groupName: 'Switzerland' })
+eq('chosen: random in CH', M.isChosen(rnd, 'proton', 'group', 'CH'), true)
+eq('not chosen: other provider', M.isChosen(rnd, 'wireguard', 'group', 'CH'), false)
+eq('not chosen: fastest in CH', M.isChosen(rnd, 'proton', 'fastest', 'CH'), false)
+eq('chosen: the item', M.isChosen(st.location, 'wireguard', 'item', 'mullvad', 'se-sto-wg-001'), true)
+
+// --- running VMs: what each really got ---
+eq('vm nets', st.vms.map(v => v.net), ['vpn', 'vpn', 'tor-vpn', 'open'])
+eq('vm engines', st.vms.map(v => v.engine), ['chromium', 'firefox', 'tor', 'chromium'])
+eq('vm locations', st.vms[2].location, 'Zurich, Switzerland')
+eq('two windows share one config file exit', st.vms.map(v => v.sharedWith), [1, 1, 0, 0])
+eq('a bad exit name is dropped', M.parseStatus(JSON.stringify({ vms: [{ id: 'deadbeef', exit: '$(x)' }] })).vms[0].exit, '')
 
 // --- providers, as each declares itself ---
 eq('three providers', st.providers.map(p => p.id), ['proton', 'wireguard', 'openvpn'])
@@ -32,6 +52,8 @@ eq('previous choice wraps', M.nextChoice(proton.options[0], '0', -1), '2')
 eq('wireguard has an import label', M.findProvider(st, 'wireguard').importLabel, 'Add WireGuard configs')
 eq('openvpn uses the openvpn exit', M.findProvider(st, 'openvpn').exit, 'openvpn')
 eq('only proton offers fastest', st.providers.filter(p => p.fastest).map(p => p.id), ['proton'])
+eq('tunnel kinds', st.providers.map(p => p.tunnel), ['per-window', 'per-location', 'per-location'])
+eq('unknown tunnel kind is per-location', M.parseProvider({ id: 'x', name: 'X', tunnel: 'whatever' }).tunnel, 'per-location')
 const bad = M.parseProvider({ id: 'x', name: 'X', options: [
   { key: 'Bad Key', type: 'choice', choices: [{ value: '1' }] },
   { key: 'mode', type: 'text' },
@@ -100,12 +122,12 @@ eq('filter by city', M.filterGroups(loc.groups, 'zurich').map(g => g.id), ['CH']
 eq('empty filter returns all', M.filterGroups(loc.groups, '  ').length, loc.groups.length)
 
 // --- results, reasons, setup ---
-eq('result ok', M.parseResult('{"provider":"proton","label":"Zurich, Switzerland"}'), { ok: true, reason: '', message: '', label: 'Zurich, Switzerland' })
+eq('result ok', M.parseResult('{"ok":true,"provider":"proton","mode":"item","label":"Zurich, Switzerland"}'), { ok: true, reason: '', message: '', label: 'Zurich, Switzerland' })
 eq('result failure', M.parseResult('{"ok":false,"reason":"certificate"}'), { ok: false, reason: 'certificate', message: '' })
 eq('reason key known', M.reasonKey('no-auth'), 'reason.no-auth')
 eq('reason key unknown', M.reasonKey('$(rm -rf)'), 'reason.error')
 eq('setup all good', M.setupNeeds(st.doctor), [])
-eq('setup nothing', M.setupNeeds(M.emptyStatus().doctor), ['setup.podman', 'setup.krun', 'setup.waypipe'])
+eq('setup nothing', M.setupNeeds(M.emptyStatus().doctor), ['setup.podman', 'setup.krun', 'setup.waypipe', 'setup.kvm'])
 eq('setup old waypipe', M.setupNeeds({ podman: true, krun: true, waypipe: true, secctx: false, images: true }), ['setup.secctx'])
 eq('setup images', M.setupNeeds({ podman: true, krun: true, waypipe: true, secctx: true, images: false }), ['setup.images'])
 eq('minutes', M.minutesSince(1000, 1000 * 1000 + 185000), 3)

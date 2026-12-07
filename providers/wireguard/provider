@@ -112,7 +112,7 @@ import_path() { # path
 
 case "${1:-}" in
     describe)
-        jq -cn '{contract: 1, name: "WireGuard config files", order: 20, exit: "wireguard", fastest: false,
+        jq -cn '{contract: 1, name: "WireGuard config files", order: 20, exit: "wireguard", fastest: false, tunnel: "per-location",
                  import: {label: "Add WireGuard configs"}, options: []}' ;;
     status)
         n="$(configs | wc -l)"

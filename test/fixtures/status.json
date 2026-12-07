@@ -9,6 +9,16 @@
       "proton": {
         "netshield": "1"
       }
+    },
+    "locations": {
+      "wireguard": {
+        "mode": "item",
+        "group": "mullvad",
+        "item": "se-sto-wg-001",
+        "groupName": "mullvad",
+        "itemName": "Stockholm 1",
+        "label": "Stockholm 1, mullvad"
+      }
     }
   },
   "doctor": {
@@ -18,19 +28,52 @@
     "secctx": true,
     "images": true,
     "tun": true,
-    "ready": true
+    "ready": true,
+    "kvm": true,
+    "tor": true
   },
-  "vpn": {
-    "provider": "wireguard",
-    "exit": "wireguard",
-    "group": "mullvad",
-    "item": "se-sto-wg-001",
-    "label": "Stockholm 1",
-    "server": "se-sto-wg-001",
-    "chosen": "2026-12-01T12:00:00+00:00"
-  },
-  "tunnelUp": true,
-  "vms": [],
+  "vms": [
+    {
+      "id": "1a2b3c4d",
+      "net": "vpn",
+      "engine": "chromium",
+      "num": "4821",
+      "location": "Stockholm 1",
+      "provider": "wireguard",
+      "exit": "dispvm-exit-vpn-s5e6f7a8b",
+      "started": 1796624496
+    },
+    {
+      "id": "5e6f7a8b",
+      "net": "vpn",
+      "engine": "firefox",
+      "num": "1307",
+      "location": "Stockholm 1",
+      "provider": "wireguard",
+      "exit": "dispvm-exit-vpn-s5e6f7a8b",
+      "started": 1796624500
+    },
+    {
+      "id": "9c0d1e2f",
+      "net": "tor-vpn",
+      "engine": "tor",
+      "num": "7730",
+      "location": "Zurich, Switzerland",
+      "provider": "proton",
+      "exit": "dispvm-exit-vpn-9c0d1e2f",
+      "started": 1796624600
+    },
+    {
+      "id": "aabbccdd",
+      "net": "open",
+      "engine": "chromium",
+      "num": "2210",
+      "location": "",
+      "provider": "",
+      "exit": "dispvm-exit-web",
+      "started": 1796624700
+    }
+  ],
   "providers": [
     {
       "contract": 1,
@@ -64,7 +107,8 @@
       "id": "proton",
       "ready": false,
       "reason": "signed-out",
-      "message": "the Proton VPN CLI is not signed in (run: protonvpn signin)"
+      "message": "the Proton VPN CLI is not signed in (run: protonvpn signin)",
+      "tunnel": "per-window"
     },
     {
       "contract": 1,
@@ -79,7 +123,8 @@
       "id": "wireguard",
       "ready": true,
       "reason": "",
-      "message": ""
+      "message": "",
+      "tunnel": "per-location"
     },
     {
       "contract": 1,
@@ -94,12 +139,22 @@
       "id": "openvpn",
       "ready": false,
       "reason": "no-configs",
-      "message": "no OpenVPN configs in /home/me/.config/dispvm/openvpn yet"
+      "message": "no OpenVPN configs in /home/me/.config/dispvm/openvpn yet",
+      "tunnel": "per-location"
     }
   ],
   "provider": "wireguard",
   "theme": {
     "color": "#1a1b26",
     "scheme": "dark"
+  },
+  "location": {
+    "mode": "item",
+    "group": "mullvad",
+    "item": "se-sto-wg-001",
+    "groupName": "mullvad",
+    "itemName": "Stockholm 1",
+    "label": "Stockholm 1, mullvad",
+    "provider": "wireguard"
   }
 }
