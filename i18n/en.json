@@ -17,7 +17,6 @@
   "section.running": "Running",
   "option.browser": "Browser",
   "option.vpn": "VPN",
-  "option.vpn.help": "Off: the open web, never your home network. On: only through the tunnel, and no network without it.",
   "option.provider": "VPN provider",
   "option.location": "Location",
   "option.location.none": "Choose a location",
@@ -59,5 +58,7 @@
   "reason.error": "Something went wrong. See $XDG_RUNTIME_DIR/dispvm.log.",
   "keys": "n new · v VPN · b browser · p location · x close · esc",
   "launch.open": "Open web, no VPN",
-  "launch.noLocation": "VPN on, but no location chosen yet"
+  "launch.noLocation": "VPN on, but no location chosen yet",
+  "option.vpn.on": "On: only through the tunnel. If the tunnel is down, no network at all.",
+  "option.vpn.off": "Off: the open web, but never your home network."
 }

@@ -205,7 +205,7 @@ Panel {
     case "vpn":
       v.glyph = vpnOn ? "\u{F099D}" : "\u{F059F}"
       v.label = strings.t("option.vpn")
-      v.detail = strings.t("option.vpn.help")
+      v.detail = strings.t(vpnOn ? "option.vpn.on" : "option.vpn.off")
       v.toggle = true
       v.checked = vpnOn
       break
