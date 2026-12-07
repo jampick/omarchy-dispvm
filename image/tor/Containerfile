@@ -1,0 +1,9 @@
+# Tor exit for one disposable VM: the tor daemon from Arch, offering SOCKS on
+# that VM's own network and nothing else. Each Tor window gets its own, so no
+# two windows share circuits, and it starts with no saved state.
+FROM docker.io/library/archlinux:latest
+RUN pacman -Syu --noconfirm --needed tor && pacman -Scc --noconfirm
+COPY entry.sh /entry.sh
+EXPOSE 9050
+USER tor
+ENTRYPOINT ["/bin/bash", "/entry.sh"]

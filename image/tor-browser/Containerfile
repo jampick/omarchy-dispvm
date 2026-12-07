@@ -1,0 +1,19 @@
+# Tor Browser for the disposable VM, on top of the browser image (same start
+# script, waypipe and socat). Tor Browser comes from torproject.org and is only
+# used if its signature checks out against the Tor Browser Developers key,
+# whose fingerprint is pinned below. torproject.org publishes it at
+# https://support.torproject.org/tbb/how-to-verify-signature/
+#
+# Build with a fixed version:  --build-arg TOR_BROWSER_VERSION=16.0.3
+# Without one, the current release from torproject.org's downloads.json.
+FROM docker.io/library/archlinux:latest AS fetch
+ARG TOR_BROWSER_VERSION=
+ARG TOR_BROWSER_KEY=EF6E286DDA85EA2A4BA7DE684E2C6E8793298290
+COPY fetch.sh /fetch.sh
+RUN pacman -Sy --noconfirm --needed gnupg curl jq xz tar \
+    && bash /fetch.sh "$TOR_BROWSER_VERSION" "$TOR_BROWSER_KEY"
+
+FROM localhost/dispvm-browser:latest
+COPY --from=fetch /opt/tor-browser /opt/tor-browser
+COPY --from=fetch /opt/tor-browser.version /opt/tor-browser.version
+LABEL org.omarchy.plugin="jampick.dispvm"
