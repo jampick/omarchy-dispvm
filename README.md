@@ -18,8 +18,8 @@ krun 1.31, libkrun 1.19, waypipe 0.11 and Tor Browser 16.0.
 
 Disposable VMs, a coloured border for each trust level, and window titles the
 guest cannot fake all come from [Qubes OS](https://www.qubes-os.org/) and its
-[disposable VMs](https://www.qubes-os.org/doc/how-to-use-disposables/). I use
-Qubes' ideas because they are good ones, and I want to say so plainly.
+[disposable VMs](https://www.qubes-os.org/doc/how-to-use-disposables/). I took
+them because they are good ideas.
 
 This plugin is a far lighter take on one Qubes feature, for a normal desktop.
 It is not a replacement for Qubes. In Qubes the desktop itself runs apart from
@@ -31,68 +31,68 @@ on the machine you work on. If you need real compartmentalisation, use Qubes.
 
 I checked each line below against the code, or tested it as described.
 
-**What it gives you**
+### What it gives you
 
-- **Page code runs in its own VM.** `podman run --runtime=krun` starts the
+- Page code runs in its own VM. `podman run --runtime=krun` starts the
   browser in a KVM micro VM with its own Linux kernel, 4 GB of RAM and 4 vCPUs.
   The browser runs as an unprivileged `web` user inside it.
-- **Nothing is kept.** The browser's home and runtime directory are in-memory
+- Nothing is kept. The browser's home and runtime directory are in-memory
   filesystems inside the VM, and the container is removed when the window
   closes. VPN keys and configs for a window live in `$XDG_RUNTIME_DIR` and go
   with it. The open exit keeps no access log and no cache.
-- **No way to your network.** Every VM gets a podman network of its own,
+- No way to your network. Every VM gets a podman network of its own,
   internal (no route anywhere) and isolated from every other podman network,
   without podman's DNS. On it are only the VM, the relay for its window and
   its exit. I checked from a container on such a network: no internet, no DNS,
   no router, no tailnet, no other window's network, only the exit's port.
-- **The open exit** (squid) allows public addresses on ports 80 and 443 only. It
+- The open exit (squid) allows public addresses on ports 80 and 443 only. It
   refuses RFC 1918, CGNAT and Tailscale (100.64/10), link-local, loopback and
   multicast, so a page cannot reach your router, NAS or tailnet. Tested: the
   router and 100.100.100.100 get 403, port 22 gets 403, example.com gets 200.
-- **VPN windows fail closed.** Through a VPN exit, everything goes into the
+- VPN windows fail closed. Through a VPN exit, everything goes into the
   tunnel, names included (DNS is looked up inside the tunnel). A private
   address means the VPN provider's side, never your LAN: I tried my router's
   address through a Proton exit and got no answer. If a window's own exit
   stops, that window has no network at all; I stopped one while two Proton
   windows were open, and the other kept working.
-- **WebRTC cannot go around the proxy.** Chromium and Firefox are set to
+- WebRTC cannot go around the proxy. Chromium and Firefox are set to
   proxied UDP only, and the VM has no route out for UDP anyway.
-- **A restricted Wayland connection.** The window comes back to your desktop
+- A restricted Wayland connection. The window comes back to your desktop
   through waypipe with `--secctx`, so Hyprland treats it as sandboxed. I
   listed what it is offered: no screen or window capture, no clipboard manager
   protocol (it cannot watch the clipboard in the background), no list of your
   other windows, no virtual keyboard or pointer, no input method, no overlays
   (layer shell), no gamma or output control, no screen lock.
-- **A title the page cannot fake.** The `[DISP ...]` prefix is added on the
+- A title the page cannot fake. The `[DISP ...]` prefix is added on the
   host by waypipe, and the border colour comes from it.
-- **Tor windows** use stock Tor Browser from torproject.org, checked against
+- Tor windows use stock Tor Browser from torproject.org, checked against
   the Tor Browser Developers signing key, with a tor of their own per window,
   so two Tor windows never share circuits.
 
-**What it does not do**
+### What it does not do
 
-- **An escape from the VM reaches your machine.** A bug in KVM, libkrun or its
+- An escape from the VM reaches your machine. A bug in KVM, libkrun or its
   virtio devices lands in a process running as you inside a rootless podman
   container, one more bug away from your account (and a KVM bug in the host
   kernel goes straight to it). Qubes keeps the desktop itself in a separate VM
   for this reason; this plugin does not.
-- **Malware already on the host** sees everything, the VM windows included.
-- **What you type or paste.** If you type a password into a phishing page in
+- Malware already on the host sees everything, the VM windows included.
+- What you type or paste. If you type a password into a phishing page in
   the VM, it is gone the same as anywhere else.
-- **The clipboard while the window has focus.** Like any Wayland window, the VM
+- The clipboard while the window has focus. Like any Wayland window, the VM
   window can read the clipboard and the primary (middle-click) selection while
   it has keyboard focus, and can set them. It can also ask to inhibit your
   keyboard shortcuts and to lock the pointer (fullscreen games and remote
   desktops do this), and it is told when you go idle.
-- **Tracking within a window.** One window is one fresh browser profile, so
+- Tracking within a window. One window is one fresh browser profile, so
   sites can still fingerprint and track you for as long as it is open.
   Chromium and Firefox here are not anonymous: that is Tor Browser's job,
   and only the Tor windows are built for it.
-- **The VPN provider sees your traffic.** With Proton the tunnel is tied to your
+- The VPN provider sees your traffic. With Proton the tunnel is tied to your
   Proton account. Each open Proton window counts as one device on your plan.
-- **Only HTTP and HTTPS.** The exits are proxies, so other protocols do not work.
-- **No GPU.** The VM renders in software. Video works but uses the CPU.
-- **Not audited.** Nobody but me has reviewed this.
+- Only HTTP and HTTPS. The exits are proxies, so other protocols do not work.
+- No GPU. The VM renders in software. Video works but uses the CPU.
+- Not audited. Nobody but me has reviewed this.
 
 Tor windows have their own limits. Each one starts a tor with no saved state,
 so it picks new entry guards every time, where Tor Browser on its own keeps
@@ -103,24 +103,24 @@ only as new as the image: run `dispvm build` when it says it is out of date.
 
 ## What it does
 
-- **Launch** from a key (`dispvm launch`), from the bar (right click the icon),
+- Launch from a key (`dispvm launch`), from the bar (right click the icon),
   or from the panel (left click, then Enter on the first row).
-- **Browser**: Chromium (the default) or Firefox, both from Arch inside the VM,
+- Browser: Chromium (the default) or Firefox, both from Arch inside the VM,
   or Tor Browser.
-- **VPN per window**: off means the open exit, on means a tunnel. The provider
+- VPN per window: off means the open exit, on means a tunnel. The provider
   is picked automatically (the first one that is set up) or by hand in the
   panel. With Tor Browser, on means tor reaches the Tor network through the VPN.
-- **Location**: "Random anywhere", "Random in <country>" (or in a folder of
+- Location: "Random anywhere", "Random in <country>" (or in a folder of
   configs), "Fastest in <country>" with Proton, or one city or config file. The
   choice is saved, so random stays random: every launch picks again, skipping
   servers above 90% load. Changing it only affects new windows. The panel's
   running list shows where each window actually went.
-- **Provider options**: whatever the provider declares shows up as a row. Proton
+- Provider options: whatever the provider declares shows up as a row. Proton
   has one, NetShield, which defaults to the highest level (malware, ads and
   trackers blocked).
-- **Running VMs** are listed in the panel with a close button; the bar icon
+- Running VMs are listed in the panel with a close button; the bar icon
   shows how many are up.
-- **Theme**: Chromium takes the current Omarchy theme colour and light or dark
+- Theme: Chromium takes the current Omarchy theme colour and light or dark
   mode at every launch. Firefox gets light or dark only (it has no policy for a
   colour). Tor Browser gets neither, see below.
 
@@ -222,28 +222,28 @@ library, or signed out, Proton says so and steps aside.
 the Proton CLI already holds in the keyring. It never asks for or sees a
 password. You have to be signed in with `protonvpn signin` once.
 
-- **Locations** come from the library's server list (`ServerList`), refreshed
+- Locations come from the library's server list (`ServerList`), refreshed
   through the library when Proton marks it stale, filtered to servers your plan
   can use, without Secure Core and Tor servers.
-- **One tunnel per window.** Every VPN window gets its own Ed25519 key pair,
+- One tunnel per window. Every VPN window gets its own Ed25519 key pair,
   made by the library's `VPNSecrets`. Proton signs its public half through
   `VPNSessionFetcher.fetch_certificate`, the same call the CLI uses for its own
   key, and `VPNPubkeyCredentials` checks the certificate matches. The WireGuard
   private key is derived from it by the library. So no window shares a key
   with another, or with your machine's own Proton connection. Nothing is
   written to `~/.config`: the config is in the window's runtime directory.
-- **Each open Proton window counts as one device on your Proton plan**, on top
+- Each open Proton window counts as one device on your Proton plan, on top
   of whatever else you have connected.
-- **NetShield** is a feature of the certificate, so it is passed to
+- NetShield is a feature of the certificate, so it is passed to
   `fetch_certificate` as `Features(netshield=N)`: 0 off, 1 malware, 2 malware,
   ads and trackers (the default here). A change applies to the next window.
   Level 2 makes Proton's DNS at 10.2.0.1 answer "no such host" for ad domains;
   I checked `doubleclick.net` and `pagead2.googlesyndication.com` through the
   exit at 0 (they answer) and at 2 (they don't). A blocked page takes about 15
   seconds to give up, since wireproxy waits out the lookup.
-- **Servers**: the fastest server in the chosen city (or country), leaving out
+- Servers: the fastest server in the chosen city (or country), leaving out
   any above 90% load when there are others.
-- **Certificates last 7 days.** A window open longer than that loses its tunnel
+- Certificates last 7 days. A window open longer than that loses its tunnel
   (and has no network, as above); open a new one.
 
 It never runs `protonvpn connect`, never touches NetworkManager, and leaves your
