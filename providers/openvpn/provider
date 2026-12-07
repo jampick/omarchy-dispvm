@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# OpenVPN config files: a provider for the Disposable VM plugin (contract 1).
+#
+#   provider describe | status | locations | refresh
+#   provider select GROUP NAME     copy the .ovpn (and auth.txt) to $DISPVM_EXIT_DIR
+#   provider import [PATH...]      copy .ovpn files, folders of them, or a .zip;
+#                                  with no PATH, paste one in the terminal
+#   provider import --auth [GROUP] save a username and password (not echoed)
+#
+# For VPNs that only hand out .ovpn files. They live in
+# $DISPVM_CONFIG_DIR/openvpn/ (~/.config/dispvm/openvpn), one folder per
+# provider if you like, the same way as the WireGuard provider:
+#
+#   openvpn/office.ovpn
+#   openvpn/windscribe/Amsterdam-UDP.ovpn
+#   openvpn/windscribe/auth.txt       username on line 1, password on line 2, mode 600
+#
+# A config that asks for auth-user-pass uses auth.txt from its folder, or from
+# openvpn/ itself. Certificates and keys must be inline (<ca>...</ca>), which is
+# how providers ship them. The exit container strips anything from the config
+# that would run a command, and adds its own kill switch (see image/openvpn).
+set -euo pipefail
+CONF="${DISPVM_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/dispvm}"
+DIR="$CONF/openvpn"
+IMAGE=localhost/dispvm-openvpn:latest
+
+fail() { jq -cn --arg r "$1" --arg m "$2" '{ok: false, ready: false, reason: $r, message: $m}'; exit "${3:-1}"; }
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9_.@+-]{1,64}$ && "$1" != .* ]]; }
+looks_like_ovpn() { grep -Eq '^[[:space:]]*remote[[:space:]]+[^[:space:]]+' "$1" && grep -Eq '^[[:space:]]*(client|tls-client|pull)([[:space:]]|$)|<ca>' "$1"; }
+# A file reference where the provider should have put the PEM inline.
+not_inline() { grep -Eq '^[[:space:]]*(ca|cert|key|tls-auth|tls-crypt|tls-crypt-v2|pkcs12|secret)[[:space:]]+[^[:space:]]' "$1"; }
+configs() {
+    [ -d "$DIR" ] || return 0
+    local f g stem name
+    for f in "$DIR"/*.ovpn "$DIR"/*/*.ovpn; do
+        [ -f "$f" ] || continue
+        stem="$(basename "$f" .ovpn)"
+        g="$(basename "$(dirname "$f")")"; [ "$(dirname "$f")" = "$DIR" ] && g=files
+        valid_name "$stem" && valid_name "$g" && looks_like_ovpn "$f" || continue
+        name="$(sed -nE 's/^[#;][[:space:]]*[Nn]ame[[:space:]]*[:=][[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "$f" | head -1 | tr -d '\000-\037<>' | cut -c1-64)"
+        printf '%s\t%s\t%s\n' "$g" "$stem" "${name:-$stem}"
+    done
+}
+conf_path() { if [ "$1" = files ]; then echo "$DIR/$2.ovpn"; else echo "$DIR/$1/$2.ovpn"; fi; }
+auth_for() { # group
+    local a; [ "$1" = files ] && a="$DIR/auth.txt" || a="$DIR/$1/auth.txt"
+    [ -f "$a" ] || a="$DIR/auth.txt"
+    [ -f "$a" ] && echo "$a"
+}
+group_name() { basename "$1" "${2:-}" | tr -c 'A-Za-z0-9_.@+-' '-' | sed 's/^[.-]*//; s/-*$//' | cut -c1-64; }
+
+import_one() { # file group
+    local f=$1 g=$2 stem dest
+    looks_like_ovpn "$f" || { echo "skipped $(basename "$f"): not an OpenVPN client config"; return 0; }
+    stem="$(basename "$f" .ovpn | tr -c 'A-Za-z0-9_.@+-' '-' | sed 's/^[.-]*//; s/-*$//' | cut -c1-64)"
+    valid_name "$stem" && valid_name "$g" || { echo "skipped $(basename "$f"): no usable name"; return 0; }
+    dest="$(conf_path "$g" "$stem")"; mkdir -p "$(dirname "$dest")"; chmod 700 "$(dirname "$dest")"
+    (umask 077; cp "$f" "$dest"); chmod 600 "$dest"
+    not_inline "$dest" && echo "added ${g}/${stem}, but it points at certificate files instead of carrying them inline, so it will not work" ||
+        echo "added ${g}/${stem}"
+}
+import_path() {
+    local p=$1 g f tmp
+    if [ -d "$p" ]; then
+        g="$(group_name "$p")"
+        for f in "$p"/*.ovpn; do [ -f "$f" ] && import_one "$f" "$g"; done
+    elif [[ "$p" == *.zip ]]; then
+        g="$(group_name "$p" .zip)"; tmp="$(mktemp -d)"
+        if bsdtar -xf "$p" -C "$tmp" -s ',.*/,,' '*.ovpn' 2>/dev/null; then
+            for f in "$tmp"/*.ovpn; do [ -f "$f" ] && import_one "$f" "$g"; done
+        else
+            echo "could not read $p"
+        fi
+        rm -rf "$tmp"
+    elif [ -f "$p" ]; then
+        import_one "$p" files
+    else
+        echo "not found: $p"
+    fi
+}
+
+case "${1:-}" in
+    describe)
+        jq -cn '{contract: 1, name: "OpenVPN config files", order: 30, exit: "openvpn", fastest: false,
+                 import: {label: "Add OpenVPN configs"}, options: []}' ;;
+    status)
+        podman image exists "$IMAGE" 2>/dev/null || fail no-image "the OpenVPN exit image is not built (dispvm build)" 0
+        [ -c /dev/net/tun ] || fail no-tun "/dev/net/tun is missing" 0
+        n="$(configs | wc -l)"
+        if [ "$n" -gt 0 ]; then jq -cn --argjson n "$n" '{ok: true, ready: true, configs: $n}'
+        else fail no-configs "no OpenVPN configs in $DIR yet" 0; fi ;;
+    locations)
+        configs | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t") | {g: .[0], id: .[1], name: .[2]})
+            | group_by(.g) | map({id: .[0].g, name: (if .[0].g == "files" then "Config files" else .[0].g end),
+                                 items: (map({id, name}) | sort_by(.name))})
+            | sort_by(if .id == "files" then "" else .name end) | {ok: true, groups: .}' ;;
+    select)
+        g="${2:-}" name="${3:-}"
+        valid_name "$g" && valid_name "$name" || fail usage "select GROUP NAME"
+        src="$(conf_path "$g" "$name")"; dest="${DISPVM_EXIT_DIR:-}"
+        [ -d "$dest" ] || fail usage "DISPVM_EXIT_DIR is not a directory"
+        [ -f "$src" ] && looks_like_ovpn "$src" || fail no-server "$src is missing or not an OpenVPN client config"
+        not_inline "$src" && fail not-inline "$src points at certificate files; use a config with them inline"
+        (umask 077; tr -d '\r' < "$src" > "$dest/client.ovpn")
+        if grep -Eq '^[[:space:]]*auth-user-pass([[:space:]]|$)' "$src"; then
+            a="$(auth_for "$g")" || fail no-auth "this config needs a username and password (dispvm vpn import --auth)"
+            [ "$(grep -c . "$a")" -ge 2 ] || fail no-auth "$a needs the username on line 1 and the password on line 2"
+            (umask 077; head -2 "$a" | tr -d '\r' > "$dest/auth.txt")
+        fi
+        chmod 600 "$dest"/*
+        label="$(configs | awk -F'\t' -v g="$g" -v s="$name" '$1 == g && $2 == s { print $3 }')"
+        jq -cn --arg l "${label:-$name}" --arg s "$name" '{ok: true, label: $l, server: $s}' ;;
+    refresh) echo '{"ok":true,"changed":false}' ;;
+    import)
+        shift
+        umask 077; mkdir -p "$DIR"; chmod 700 "$DIR"
+        if [ "${1:-}" = --auth ]; then
+            g="${2:-}"; dest="$DIR/auth.txt"
+            if [ -n "$g" ]; then valid_name "$g" || { echo "Not a folder name: $g"; exit 2; }; mkdir -p "$DIR/$g"; dest="$DIR/$g/auth.txt"; fi
+            read -rp "OpenVPN username: " user
+            read -rsp "OpenVPN password (not shown): " pass; echo
+            [ -n "$user" ] && [ -n "$pass" ] || { echo "Both are needed. Nothing was saved."; exit 1; }
+            tmp="$(mktemp "$dest.XXXX")"; printf '%s\n%s\n' "$user" "$pass" > "$tmp"; chmod 600 "$tmp"; mv "$tmp" "$dest"
+            echo "Saved to $dest (only you can read it)."
+            exit 0
+        fi
+        if [ $# -gt 0 ]; then
+            for p in "$@"; do import_path "$p"; done
+            exit 0
+        fi
+        echo "Add OpenVPN configs for the Disposable VM."
+        echo "Type the path of a .ovpn file, a folder of them or a .zip and press Enter,"
+        echo "or paste a whole config (it is not shown) and press Ctrl-D on an empty line."
+        stty -echo 2>/dev/null || true
+        IFS= read -r first || { stty echo 2>/dev/null; exit 1; }
+        first="${first/#\~/$HOME}"
+        if [ -e "$first" ]; then stty echo 2>/dev/null || true; echo "$first"; import_path "$first"
+        else
+            tmp="$(mktemp "$DIR/.import.XXXX")"
+            printf '%s\n' "$first" > "$tmp"; cat >> "$tmp"
+            stty echo 2>/dev/null || true; echo
+            looks_like_ovpn "$tmp" || { rm -f "$tmp"; echo "That does not look like an OpenVPN client config. Nothing was saved."; exit 1; }
+            read -rp "A short name for it (letters, digits, . _ -): " name
+            valid_name "$name" || { rm -f "$tmp"; echo "Not a usable name. Nothing was saved."; exit 1; }
+            mv "$tmp" "$DIR/$name.ovpn"; chmod 600 "$DIR/$name.ovpn"; echo "Saved as $DIR/$name.ovpn."
+        fi
+        if [ ! -f "$DIR/auth.txt" ] && grep -lqE '^[[:space:]]*auth-user-pass' "$DIR"/*.ovpn "$DIR"/*/*.ovpn 2>/dev/null; then
+            read -rp "These configs want a username and password. Enter them now? [y/N] " yn
+            [[ "$yn" =~ ^[Yy] ]] && exec "$0" import --auth
+        fi ;;
+    *) fail usage "provider describe|status|locations|select GROUP NAME|refresh|import [PATH...|--auth [GROUP]]" 2 ;;
+esac

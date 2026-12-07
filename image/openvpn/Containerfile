@@ -1,0 +1,12 @@
+# OpenVPN exit for the disposable VMs. openvpn makes its own tun device inside
+# this container's network namespace (rootless podman, --device /dev/net/tun,
+# NET_ADMIN only in that namespace), and tinyproxy turns the tunnel into an HTTP
+# proxy for the VMs. An nftables kill switch in the same namespace drops every
+# packet that is not going into the tunnel or to the VPN server itself, so a
+# dead tunnel means no network, never a fallback route.
+FROM docker.io/library/archlinux:latest
+RUN pacman -Syu --noconfirm --needed openvpn tinyproxy nftables iproute2 && pacman -Scc --noconfirm
+COPY entry.sh up.sh /opt/dispvm/
+COPY tinyproxy.conf /opt/dispvm/tinyproxy.conf
+EXPOSE 3128
+ENTRYPOINT ["/bin/bash", "/opt/dispvm/entry.sh"]
