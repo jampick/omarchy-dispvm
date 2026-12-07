@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# browservm: Firefox inside a KVM micro VM, shown as a normal window with a
+# coloured border so you can tell which compartment it is.
+#
+#   browservm [-e chromium|firefox] [disp] [URL]     disposable: nothing is kept (red)
+#   browservm [-e chromium|firefox] keep NAME [URL]  profile kept in volume browservm-NAME (blue)
+#   browservm rm NAME                                delete a kept profile
+#   -n vpn   send the browser through the Proton tunnel (agentvm -N vpn); with
+#            no tunnel it gets no network. Default -n open: any public site.
+# Default engine is firefox. Run from a key binding (no terminal), output goes
+# to $XDG_RUNTIME_DIR/browservm.log and a failure shows a notification.
+#
+# The VM has no route to anything. Web traffic goes through the "open" proxy
+# (any public site, never the home network). The window reaches the desktop
+# through waypipe on a restricted Wayland connection: no screen capture, no
+# clipboard manager access, no fake keyboard. The "[DISP] " / "[KEEP name] "
+# title prefix is added on the host side, so the page cannot remove it, and
+# Hyprland colours the border from it (~/.config/hypr/vmborders.lua).
+set -euo pipefail
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+IMAGE=localhost/browservm:latest
+PROXY_IMAGE=localhost/agentvm-proxy:latest
+JAIL=agentvm-jail
+WAYPIPE="$(command -v waypipe || echo "$HERE/bin/waypipe")"
+
+engine=firefox net=open
+while [ $# -gt 0 ]; do case "$1" in
+    -e) engine="${2:?-e chromium|firefox}"; shift 2 ;;
+    -n) net="${2:?-n open|vpn}"; shift 2 ;;
+    *) break ;;
+esac; done
+case "$net" in open|vpn) ;; *) echo "browservm: -n must be open or vpn" >&2; exit 2 ;; esac
+case "$engine" in chromium|firefox) ;; *) echo "browservm: engine must be chromium or firefox" >&2; exit 2 ;; esac
+if [ ! -t 1 ]; then
+    exec >>"$XDG_RUNTIME_DIR/browservm.log" 2>&1
+    trap 'rc=$?; [ $rc -ne 0 ] && notify-send -u critical "Disposable browser" "Failed to start (exit $rc). See $XDG_RUNTIME_DIR/browservm.log"' ERR
+fi
+
+kind=disp name="" url=""
+case "${1:-}" in
+    rm) exec podman volume rm "browservm-${2:?name}" ;;
+    keep) kind=keep; name="${2:?browservm keep NAME [URL]}"; url="${3:-}"
+          [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "browservm: NAME may only use letters, digits, - and _" >&2; exit 2; } ;;
+    disp) url="${2:-}" ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    *) url="${1:-}" ;;
+esac
+
+id="$kind-${name:-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
+if [ "$kind" = keep ]; then
+    prefix="[KEEP $name] "; vol=(-v "browservm-$name:/home/web")
+    podman container exists "browservm-$id" && { echo "browservm: $name is already running" >&2; exit 1; }
+else
+    prefix="[DISP] "; vol=()
+    [ "$net" = vpn ] && prefix="[DISP VPN] "
+fi
+
+"$HERE/agentvm" proxy start "$net"
+prefix3="$(podman network inspect "$JAIL" --format '{{range .Subnets}}{{.Subnet}}{{end}}' | sed 's|\.0/24$||')"
+dir="$XDG_RUNTIME_DIR/browservm/$id"; mkdir -p "$dir"; chmod 700 "$dir"
+
+cleanup() {
+    podman rm -f "browservm-$id" "browservm-bridge-$id" >/dev/null 2>&1 || true
+    [ -n "${wp:-}" ] && kill "$wp" 2>/dev/null || true
+    rm -rf "$dir"
+}
+trap cleanup EXIT
+
+# Host side of the window channel, on a sandboxed Wayland connection.
+"$WAYPIPE" --no-gpu -s "$dir/wp.sock" --secctx "browservm-$kind" --title-prefix "$prefix" client &
+wp=$!
+for _ in $(seq 50); do [ -S "$dir/wp.sock" ] && break; sleep 0.1; done
+[ -S "$dir/wp.sock" ] || { echo "browservm: waypipe did not start" >&2; exit 1; }
+
+# The VM gets a fixed address so the relay can refuse everyone else on the jail
+# network. The VM has no network card of its own, so it cannot fake another
+# address.
+used="$(podman network inspect "$JAIL" --format '{{range .Containers}}{{range .Interfaces}}{{range .Subnets}}{{.IPNet}} {{end}}{{end}}{{end}}' 2>/dev/null || true)"
+vmip=""
+for _ in $(seq 40); do
+    c="$prefix3.$(( (RANDOM % 200) + 20 ))"
+    case " $used" in *" $c/"*) ;; *) vmip=$c; break ;; esac
+done
+[ -n "$vmip" ] || { echo "browservm: no free address on $JAIL" >&2; exit 1; }
+
+# Relay from the jail network to that socket, for this VM's address only.
+podman run -d --rm --name "browservm-bridge-$id" --network "$JAIL" --cap-drop=ALL --read-only \
+    -v "$dir:/wp" --entrypoint socat "$PROXY_IMAGE" -d -d \
+    "TCP-LISTEN:7000,fork,reuseaddr,range=$vmip/32" UNIX-CONNECT:/wp/wp.sock >/dev/null
+for _ in $(seq 50); do podman logs "browservm-bridge-$id" 2>&1 | grep -q "listening on" && break; sleep 0.1; done
+bridge="$(podman inspect "browservm-bridge-$id" --format "{{(index .NetworkSettings.Networks \"$JAIL\").IPAddress}}")"
+
+args=(); [ -n "$url" ] && args=("$url")
+podman run --rm --runtime=krun --name "browservm-$id" --hostname "$id" \
+    --annotation krun.ram_mib=4096 --annotation krun.cpus=4 \
+    --network "$JAIL:ip=$vmip" --env-host=false --shm-size 1g \
+    -e ENGINE="$engine" -e DISPLAY_BRIDGE="$bridge:7000" -e PROXY_HOSTPORT="$prefix3.$([ "$net" = vpn ] && echo 4 || echo 3):3128" \
+    "${vol[@]}" "$IMAGE" /bin/bash /start.sh "${args[@]}"

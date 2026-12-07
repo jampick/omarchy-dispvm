@@ -1,0 +1,7 @@
+# Proton (WireGuard) exit for the browser VMs: wireproxy turns the tunnel into
+# an HTTP proxy, in userspace, with no privileges and no host network changes.
+FROM docker.io/library/archlinux:latest
+RUN pacman -Syu --noconfirm --needed wireproxy && pacman -Scc --noconfirm
+COPY wireproxy.conf /opt/wireproxy/wireproxy.conf
+EXPOSE 3128
+ENTRYPOINT ["wireproxy", "-c", "/opt/wireproxy/wireproxy.conf", "-i", "127.0.0.1:9080"]

@@ -1,0 +1,9 @@
+# Browser image for a micro VM. Arch, so waypipe matches the host's version.
+FROM docker.io/library/archlinux:latest
+RUN pacman -Syu --noconfirm --needed firefox chromium waypipe socat mesa noto-fonts ttf-liberation noto-fonts-emoji \
+    && pacman -Scc --noconfirm \
+    && useradd -m -u 1000 -s /bin/bash web
+COPY policies.json /usr/lib/firefox/distribution/policies.json
+COPY start.sh /start.sh
+ENV MOZ_ENABLE_WAYLAND=1
+CMD ["/bin/bash", "/start.sh"]

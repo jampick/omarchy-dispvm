@@ -1,0 +1,4 @@
+*.conf
+!prototype/**/wireproxy.conf
+/var/
+*.log
