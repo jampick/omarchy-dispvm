@@ -11,9 +11,9 @@ import "Model.js" as Model
 // The panel is one list of rows driven by a single cursor, shared by mouse
 // and keyboard, the way the first-party panels work. In its main view the
 // rows are: setup (only when something is missing), launch, browser, VPN,
-// provider and location (only with the VPN on), then the running VMs. The
-// location picker swaps the same list for countries, then that country's
-// cities.
+// provider, location and the provider's own options (only with the VPN on),
+// then the running VMs. The location picker swaps the same list for the
+// provider's groups (countries, or folders of configs), then their items.
 Panel {
   id: root
   moduleName: "jampick.dispvm"
@@ -32,7 +32,9 @@ Panel {
 
   readonly property var st: svc.status
   readonly property bool vpnOn: st.settings.vpn
-  readonly property bool isProton: st.settings.provider === "proton"
+  // Everything provider-specific comes from what the provider declares.
+  readonly property var prov: svc.provider
+  readonly property bool provReady: prov !== null && prov.ready
   readonly property bool needsLocation: vpnOn && svc.vpnLabel === ""
 
   // Items inside the lazily built content, null until it first exists.
@@ -58,6 +60,13 @@ Panel {
     return id
   }
 
+  // A provider's failure: the panel's own text for reasons it knows, the
+  // provider's message for the rest.
+  function reasonText(reason, message) {
+    if (Model.isKnownReason(reason) || message === "") return strings.t(Model.reasonKey(reason))
+    return message
+  }
+
   function mainRows() {
     var r = []
     if (st.valid && svc.setupNeeds.length > 0) {
@@ -71,9 +80,17 @@ Panel {
     r.push({ kind: "vpn" })
     if (vpnOn) {
       if (svc.providers.length > 1) r.push({ kind: "provider" })
-      r.push({ kind: "location" })
+      if (svc.providers.length === 0) r.push({ kind: "note", text: strings.t("provider.none") })
+      else if (prov && !prov.ready) {
+        r.push({ kind: "note", text: reasonText(prov.reason, prov.message) })
+        if (prov.importLabel !== "") r.push({ kind: "addConfig" })
+      }
+      if (provReady) {
+        r.push({ kind: "location" })
+        for (var o = 0; o < prov.options.length; o++) r.push({ kind: "provOption", option: prov.options[o] })
+      }
     }
-    if (svc.lastError !== "") r.push({ kind: "error", text: strings.t(Model.reasonKey(svc.lastError)) })
+    if (svc.lastError !== "") r.push({ kind: "error", text: reasonText(svc.lastError, svc.lastErrorMessage) })
     if (svc.vms.length > 0) {
       r.push({ kind: "header", text: strings.t("section.running") })
       for (var i = 0; i < svc.vms.length; i++) r.push({ kind: "vm", vm: svc.vms[i] })
@@ -86,24 +103,25 @@ Panel {
     if (svc.applying) return [{ kind: "note", text: strings.t("picker.applying") }]
     if (!svc.locationsLoaded) return [{ kind: "note", text: strings.t("picker.loading") }]
     if (svc.locationsReason !== "") {
-      r.push({ kind: "error", text: strings.t(Model.reasonKey(svc.locationsReason)) })
-      if (st.settings.provider === "wireguard") r.push({ kind: "addConfig" })
+      r.push({ kind: "error", text: reasonText(svc.locationsReason, svc.locationsMessage) })
+      if (prov && prov.importLabel !== "") r.push({ kind: "addConfig" })
       return r
     }
     // A provider with one group (config files) goes straight to its items.
     var group = pickedGroup || (svc.locations.length === 1 ? svc.locations[0] : null)
     if (group) {
       if (pickedGroup && svc.locations.length > 1) r.push({ kind: "back" })
-      if (isProton) r.push({ kind: "fastest", group: group })
+      if (prov && prov.fastest) r.push({ kind: "fastest", group: group })
       for (var i = 0; i < group.items.length; i++) r.push({ kind: "item", group: group, item: group.items[i] })
-      if (st.settings.provider === "wireguard") r.push({ kind: "addConfig" })
+      if (prov && prov.importLabel !== "") r.push({ kind: "addConfig" })
       return r
     }
     // The country in use goes first, so changing city there is one step.
-    var current = st.vpn && st.vpn.provider === st.settings.provider ? st.vpn.group : ""
+    var current = st.vpn && st.vpn.provider === svc.providerId ? st.vpn.group : ""
     for (var c = 0; c < filteredGroups.length; c++) if (filteredGroups[c].id === current) r.push({ kind: "group", group: filteredGroups[c] })
     for (var g = 0; g < filteredGroups.length; g++) if (filteredGroups[g].id !== current) r.push({ kind: "group", group: filteredGroups[g] })
     if (r.length === 0) r.push({ kind: "note", text: strings.t("picker.none") })
+    if (prov && prov.importLabel !== "" && query === "") r.push({ kind: "addConfig" })
     return r
   }
 
@@ -168,7 +186,10 @@ Panel {
     case "launch": launchNow(); break
     case "engine": svc.cycleEngine(); break
     case "vpn": svc.toggleVpn(); break
-    case "provider": svc.cycleProvider(); break
+    case "provider": svc.cycleProvider(dx === undefined ? 1 : dx); break
+    case "provOption":
+      svc.setProviderOption(row.option.key, Model.nextChoice(row.option, Model.optionValue(st, svc.providerId, row.option), dx === undefined ? 1 : dx))
+      break
     case "location": openPicker(); break
     case "vm": break  // closing takes x, Delete or the row's button, never Enter
     case "back": back(); break
@@ -179,7 +200,7 @@ Panel {
       break
     case "fastest": choose(row.group, null); break
     case "item": choose(row.group, row.item); break
-    case "addConfig": svc.addWireguardConfig(); break
+    case "addConfig": svc.importForProvider(); break
     }
   }
 
@@ -195,7 +216,7 @@ Panel {
       v.glyph = svc.launching ? "\u{F14DE}" : "\u{F0415}"
       v.label = svc.launching ? strings.t("launching") : strings.t("launch")
       v.detail = !vpnOn ? strings.t("launch.open")
-        : (svc.vpnLabel !== "" ? strings.t("launch.vpn").arg(root.providerName(st.settings.provider) + ", " + svc.vpnLabel) : strings.t("launch.noLocation"))
+        : (svc.vpnLabel !== "" ? strings.t("launch.vpn").arg((prov ? prov.name + ", " : "") + svc.vpnLabel) : strings.t("launch.noLocation"))
       break
     case "engine":
       v.glyph = st.settings.engine === "firefox" ? "\u{F0239}" : "\u{F02AF}"
@@ -212,7 +233,15 @@ Panel {
     case "provider":
       v.glyph = "\u{F0582}"
       v.label = strings.t("option.provider")
-      v.value = providerName(st.settings.provider)
+      v.value = prov ? prov.name : ""
+      v.detail = st.settings.provider === "auto" && provReady ? strings.t("provider.auto") : ""
+      v.tone = provReady ? "normal" : "urgent"
+      break
+    case "provOption":
+      v.glyph = "\u{F099D}"
+      v.label = row.option.label
+      v.detail = row.option.help
+      v.value = Model.optionLabel(row.option, Model.optionValue(st, svc.providerId, row.option))
       break
     case "location":
       v.glyph = "\u{F0352}"
@@ -243,7 +272,7 @@ Panel {
       v.value = row.item.load >= 0 ? strings.t("picker.load").arg(Commons.I18n.formatNumber(row.item.load)) : ""
       if (svc.status.vpn && svc.status.vpn.group === row.group.id && svc.status.vpn.item === row.item.id) v.action = "\u{F012C}"
       break
-    case "addConfig": v.glyph = "\u{F0415}"; v.label = strings.t("picker.addConfig"); break
+    case "addConfig": v.glyph = "\u{F0415}"; v.label = prov ? prov.importLabel : ""; break
     }
     return v
   }
@@ -326,7 +355,7 @@ Panel {
         if (dy !== 0) { root.moveCursor(dy); return }
         var row = root.rows[root.cursor]
         if (root.picking && dx < 0) root.back()
-        else if (row && (row.kind === "engine" || row.kind === "provider" || row.kind === "group")) root.activate(row, dx)
+        else if (row && (row.kind === "engine" || row.kind === "provider" || row.kind === "provOption" || row.kind === "group")) root.activate(row, dx)
         else if (row && row.kind === "vpn" && (dx > 0) !== root.vpnOn) svc.toggleVpn()
       }
       onActivateRequested: { if (!root.cursorActive) { root.cursorActive = true; root.clampCursor() } root.activate(root.rows[root.cursor]) }
@@ -357,7 +386,7 @@ Panel {
           id: hero
           width: parent.width
           title: root.picking ? strings.t("picker.title") : strings.t("title")
-          meta: root.picking ? root.providerName(root.st.settings.provider)
+          meta: root.picking ? (root.prov ? root.prov.name : "")
             : (svc.vms.length > 0 ? strings.tn("meta.running", svc.vms.length).arg(Commons.I18n.formatNumber(svc.vms.length)) : strings.t("meta.idle"))
           foreground: root.foreground
           fontFamily: root.fontFamily

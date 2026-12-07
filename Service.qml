@@ -26,15 +26,22 @@ Item {
   readonly property var settingsData: status.settings
   readonly property bool ready: status.valid && status.doctor.ready
   readonly property var setupNeeds: status.valid ? Model.setupNeeds(status.doctor) : []
-  readonly property string vpnLabel: status.vpn && status.vpn.provider === status.settings.provider ? status.vpn.label : ""
+  // The provider in use (settings, or the first ready one with "auto"), as
+  // bin/dispvm decided it, and what that provider declares about itself.
+  readonly property var providers: status.providers
+  readonly property string providerId: status.provider
+  readonly property var provider: Model.findProvider(status, status.provider)
+  readonly property string vpnLabel: status.vpn && status.vpn.provider === status.provider ? status.vpn.label : ""
 
-  property var providers: []
   property var locations: []
   property string locationsReason: ""
+  property string locationsMessage: ""
   property bool locationsLoaded: false
 
-  // Reason code of the last failed action, translated by the panel.
+  // Reason code of the last failed action, translated by the panel, and the
+  // provider's own message for reasons the panel does not know.
   property string lastError: ""
+  property string lastErrorMessage: ""
   property bool launching: false
   readonly property bool loadingLocations: locationsProc.running
   readonly property bool applying: selectProc.running
@@ -71,24 +78,43 @@ Item {
 
   function cycleEngine() { setOption("engine", status.settings.engine === "chromium" ? "firefox" : "chromium") }
   function toggleVpn() { setOption("vpn", !status.settings.vpn) }
-  function cycleProvider() {
+  function cycleProvider(step) {
     if (providers.length < 2) return
     var i = 0
-    for (var k = 0; k < providers.length; k++) if (providers[k].id === status.settings.provider) i = k
-    setOption("provider", providers[(i + 1) % providers.length].id)
+    for (var k = 0; k < providers.length; k++) if (providers[k].id === providerId) i = k
+    var next = providers[(i + (step < 0 ? providers.length - 1 : 1)) % providers.length].id
+    var copy = JSON.parse(JSON.stringify(status))
+    copy.provider = next
+    status = copy
+    setOption("provider", next)
     locations = []
     locationsLoaded = false
+  }
+
+  // A provider-declared option (NetShield, say). bin/dispvm checks it against
+  // the provider's own list, and restarts only the VPN exit if it must.
+  function setProviderOption(key, value) {
+    if (setProc.running || !provider) return
+    lastError = ""
+    setProc.command = [root.runner, root.dispvm, "vpn", "option", String(key), String(value)]
+    var next = JSON.parse(JSON.stringify(status))
+    if (!next.settings.providerOptions[providerId]) next.settings.providerOptions[providerId] = {}
+    next.settings.providerOptions[providerId][key] = String(value)
+    status = next
+    setProc.running = true
   }
 
   function loadLocations() {
     if (locationsProc.running) return
     locationsReason = ""
+    locationsMessage = ""
     locationsProc.running = true
   }
 
   function selectLocation(group, item) {
     if (selectProc.running) return
     lastError = ""
+    lastErrorMessage = ""
     selectProc.command = [root.runner, root.dispvm, "vpn", "select", String(group), String(item || "")]
     selectProc.running = true
   }
@@ -100,9 +126,10 @@ Item {
     Quickshell.execDetached(["xdg-terminal-exec", "--", "bash", "-c", script, "dispvm"].concat(args))
   }
   function buildImages() { openTerminal([root.dispvm, "build"]) }
-  function addWireguardConfig() { openTerminal([root.pluginDir + "/providers/wireguard", "import"]) }
+  // The provider in use asks for what it needs (files, a paste, a password).
+  function importForProvider() { openTerminal([root.dispvm, "vpn", "import"]) }
 
-  Component.onCompleted: { refresh(); providersProc.running = true }
+  Component.onCompleted: refresh()
 
   onPanelOpenChanged: if (panelOpen) refresh()
 
@@ -138,27 +165,14 @@ Item {
   }
 
   Process {
-    id: providersProc
-    command: [root.runner, root.dispvm, "vpn", "providers"]
+    id: setProc
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var list = []
-        try { list = JSON.parse(text) } catch (e) { list = [] }
-        var clean = []
-        for (var i = 0; list instanceof Array && i < list.length && i < 16; i++) {
-          var p = list[i] || {}
-          if (/^[a-z0-9-]{1,32}$/.test(String(p.id || "")) && typeof p.name === "string")
-            clean.push({ id: p.id, name: p.name.slice(0, 48) })
-        }
-        root.providers = clean
+        var r = Model.parseResult(text)
+        if (!r.ok && text.trim() !== "") { root.lastError = r.reason; root.lastErrorMessage = r.message }
       }
     }
-  }
-
-  Process {
-    id: setProc
-    stdout: StdioCollector { waitForEnd: true }
     onExited: root.refresh()
   }
 
@@ -171,6 +185,7 @@ Item {
         var r = Model.parseLocations(text)
         root.locations = r.groups
         root.locationsReason = r.ok ? "" : r.reason
+        root.locationsMessage = r.ok ? "" : r.message
         root.locationsLoaded = true
       }
     }
@@ -182,7 +197,7 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var r = Model.parseResult(text)
-        if (!r.ok) root.lastError = r.reason
+        if (!r.ok) { root.lastError = r.reason; root.lastErrorMessage = r.message }
       }
     }
     onExited: function(code) {

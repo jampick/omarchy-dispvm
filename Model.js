@@ -1,8 +1,9 @@
 // Pure parsing and formatting for the Disposable VM panel. No QML, no I/O, so
 // it runs under Node for the tests in test/model.test.js.
 //
-// Everything parsed here comes from bin/dispvm and the VPN providers, and the
-// Proton location list is built from data Proton serves over the network. So
+// Everything parsed here comes from bin/dispvm and the VPN providers, which
+// may be any program the user installed, and whose location lists can come
+// from data a VPN service serves over the network. So
 // every field is checked for type and bounded in size before the panel shows
 // it, and anything that fails a check is dropped rather than guessed at.
 
@@ -10,6 +11,9 @@ var MAX_GROUPS = 300
 var MAX_ITEMS = 200
 var MAX_VMS = 64
 var MAX_NAME = 64
+var MAX_PROVIDERS = 16
+var MAX_OPTIONS = 8
+var MAX_CHOICES = 12
 
 function _json(text) {
   try { return JSON.parse(String(text || "")) } catch (e) { return null }
@@ -31,8 +35,10 @@ function _int(value, lo, hi, fallback) {
 function emptyStatus() {
   return {
     valid: false,
-    settings: { engine: "chromium", vpn: false, provider: "proton" },
-    doctor: { podman: false, krun: false, waypipe: false, secctx: false, images: false, protonLib: false, ready: false },
+    settings: { engine: "chromium", vpn: false, provider: "auto", providerOptions: {} },
+    doctor: { podman: false, krun: false, waypipe: false, secctx: false, images: false, tun: false, ready: false },
+    providers: [],
+    provider: "",
     vpn: null,
     tunnelUp: false,
     vms: [],
@@ -50,7 +56,20 @@ function parseStatus(text) {
   var set = raw.settings || {}
   s.settings.engine = set.engine === "firefox" ? "firefox" : "chromium"
   s.settings.vpn = set.vpn === true
-  s.settings.provider = /^[a-z0-9-]{1,32}$/.test(String(set.provider || "")) ? set.provider : "proton"
+  s.settings.provider = /^[a-z0-9-]{1,32}$/.test(String(set.provider || "")) ? set.provider : "auto"
+  var po = set.providerOptions && typeof set.providerOptions === "object" ? set.providerOptions : {}
+  for (var pid in po) {
+    if (!/^[a-z0-9-]{1,32}$/.test(pid) || !po[pid] || typeof po[pid] !== "object") continue
+    s.settings.providerOptions[pid] = {}
+    for (var ok in po[pid]) if (/^[a-z][a-z0-9_]{0,31}$/.test(ok)) s.settings.providerOptions[pid][ok] = _str(String(po[pid][ok]), 64)
+  }
+
+  var plist = raw.providers instanceof Array ? raw.providers : []
+  for (var pi = 0; pi < plist.length && s.providers.length < MAX_PROVIDERS; pi++) {
+    var pv = parseProvider(plist[pi])
+    if (pv) s.providers.push(pv)
+  }
+  s.provider = /^[a-z0-9-]{1,32}$/.test(String(raw.provider || "")) ? raw.provider : ""
 
   var doc = raw.doctor || {}
   for (var k in s.doctor) s.doctor[k] = doc[k] === true
@@ -85,12 +104,77 @@ function parseStatus(text) {
   return s
 }
 
+// One entry of `dispvm vpn providers`: the provider's describe output plus
+// its readiness. Anything a provider declares is checked here, since a
+// provider can be any program the user dropped into ~/.config/dispvm/providers.
+function parseProvider(p) {
+  if (!p || typeof p !== "object") return null
+  var id = String(p.id || "")
+  if (!/^[a-z0-9-]{1,32}$/.test(id)) return null
+  var name = _str(p.name, 48)
+  if (name === "") return null
+  var options = []
+  var src = p.options instanceof Array ? p.options : []
+  for (var i = 0; i < src.length && options.length < MAX_OPTIONS; i++) {
+    var o = src[i] || {}
+    var key = String(o.key || "")
+    if (!/^[a-z][a-z0-9_]{0,31}$/.test(key) || o.type !== "choice") continue
+    var choices = []
+    var cs = o.choices instanceof Array ? o.choices : []
+    for (var j = 0; j < cs.length && choices.length < MAX_CHOICES; j++) {
+      var c = cs[j] || {}
+      var value = String(c.value === undefined ? "" : c.value)
+      if (!/^[A-Za-z0-9._-]{1,64}$/.test(value)) continue
+      choices.push({ value: value, label: _str(c.label, 48) || value })
+    }
+    if (choices.length === 0) continue
+    var def = String(o["default"] === undefined ? choices[0].value : o["default"])
+    options.push({ key: key, label: _str(o.label, 48) || key, help: _str(o.help, 160), choices: choices,
+                   def: choices.some(function(x) { return x.value === def }) ? def : choices[0].value })
+  }
+  var imp = p["import"] && typeof p["import"] === "object" ? _str(p["import"].label, 48) : ""
+  return {
+    id: id, name: name,
+    ready: p.ready === true,
+    reason: /^[a-z0-9-]{1,32}$/.test(String(p.reason || "")) ? p.reason : "",
+    message: _str(p.message, 200),
+    exit: p.exit === "openvpn" ? "openvpn" : "wireguard",
+    fastest: p.fastest === true,
+    importLabel: imp,
+    options: options
+  }
+}
+
+// The value an option has now: the saved one if it is still a choice, else
+// the provider's default.
+function optionValue(status, providerId, option) {
+  var saved = (status.settings.providerOptions[providerId] || {})[option.key]
+  for (var i = 0; i < option.choices.length; i++) if (option.choices[i].value === saved) return saved
+  return option.def
+}
+
+function optionLabel(option, value) {
+  for (var i = 0; i < option.choices.length; i++) if (option.choices[i].value === value) return option.choices[i].label
+  return value
+}
+
+function nextChoice(option, value, step) {
+  var n = option.choices.length, at = 0
+  for (var i = 0; i < n; i++) if (option.choices[i].value === value) at = i
+  return option.choices[(at + (step < 0 ? n - 1 : 1)) % n].value
+}
+
+function findProvider(status, id) {
+  for (var i = 0; i < status.providers.length; i++) if (status.providers[i].id === id) return status.providers[i]
+  return null
+}
+
 // A provider's `locations`: {"ok": true, "groups": [{id, name, load, items: [{id, name, load}]}]}
 // or {"ok": false, "reason": "..."}.
 function parseLocations(text) {
   var raw = _json(text)
-  if (!raw || typeof raw !== "object") return { ok: false, reason: "error", groups: [] }
-  if (raw.ok !== true) return { ok: false, reason: _str(raw.reason, 32) || "error", groups: [] }
+  if (!raw || typeof raw !== "object") return { ok: false, reason: "error", message: "", groups: [] }
+  if (raw.ok !== true) return { ok: false, reason: _str(raw.reason, 32) || "error", message: _str(raw.message, 200), groups: [] }
   var groups = []
   var src = raw.groups instanceof Array ? raw.groups : []
   for (var i = 0; i < src.length && groups.length < MAX_GROUPS; i++) {
@@ -109,15 +193,15 @@ function parseLocations(text) {
     }
     groups.push({ id: gid, name: gname, load: _int(g.load, 0, 100, -1), items: items })
   }
-  return { ok: true, reason: "", groups: groups }
+  return { ok: true, reason: "", message: "", groups: groups }
 }
 
 // Providers answer failures with a reason code; anything else is "error".
 function parseResult(text) {
   var raw = _json(text)
   if (!raw || typeof raw !== "object") return { ok: false, reason: "error" }
-  if (raw.ok === false) return { ok: false, reason: _str(raw.reason, 32) || "error" }
-  return { ok: true, reason: "", label: _str(raw.label, MAX_NAME * 2) }
+  if (raw.ok === false) return { ok: false, reason: _str(raw.reason, 32) || "error", message: _str(raw.message, 200) }
+  return { ok: true, reason: "", message: "", label: _str(raw.label, MAX_NAME * 2) }
 }
 
 // Case-insensitive match on the country name, its code, or any city in it.
@@ -153,13 +237,17 @@ function setupNeeds(doctor) {
 }
 
 // i18n key for a provider failure reason.
+// Generic reasons any provider may give have a translated text; anything
+// else is the provider's own, and the panel shows the provider's message.
+var KNOWN_REASONS = ["unreachable", "certificate", "no-server", "bad-server", "no-configs", "no-auth", "not-inline", "no-image", "no-tun"]
 function reasonKey(reason) {
-  var known = ["signed-out", "no-library", "unreachable", "certificate", "no-server", "bad-server", "no-configs"]
-  return known.indexOf(reason) !== -1 ? "reason." + reason : "reason.error"
+  return KNOWN_REASONS.indexOf(reason) !== -1 ? "reason." + reason : "reason.error"
 }
+function isKnownReason(reason) { return KNOWN_REASONS.indexOf(reason) !== -1 }
 
 if (typeof module !== "undefined") {
   module.exports = { parseStatus: parseStatus, parseLocations: parseLocations, parseResult: parseResult,
     filterGroups: filterGroups, minutesSince: minutesSince, setupNeeds: setupNeeds, reasonKey: reasonKey,
-    emptyStatus: emptyStatus }
+    emptyStatus: emptyStatus, parseProvider: parseProvider, optionValue: optionValue, optionLabel: optionLabel,
+    nextChoice: nextChoice, findProvider: findProvider, isKnownReason: isKnownReason }
 }
