@@ -382,14 +382,22 @@ password in the terminal), then builds the images with `dispvm build`. The
 panel's setup row runs the same thing in a terminal. If everything is already
 there it only builds.
 
-### Keys and borders
+### Keys, borders and the default browser
 
-Both are options in the panel, under "Desktop", and both start off:
+These are options in the panel, under "Desktop", and all start off:
 
 - Keys: Super+Shift+Enter opens a disposable browser, and Super+Ctrl+Shift+Enter
   opens the panel. Super+Shift+Enter is Omarchy's own browser key, so this takes
   it over; the normal browser is still on Super+Shift+B.
 - Coloured borders: red around disposable windows, purple around Tor Browser.
+- Default browser: links from other apps, and Super+Shift+B, open in a new
+  disposable browser. It sets the default the way `omarchy default browser`
+  does (`xdg-settings`, which writes `~/.config/mimeapps.list`), with a desktop
+  entry in `~/.local/share/applications/jampick.dispvm-browser.desktop` that
+  runs `bin/dispvm-browser`. Turning it off puts back the browser you had
+  before. Omarchy's web apps need a Chromium-based default and otherwise use
+  Chrome or Chromium, so they keep opening outside the VM. Each link is a new
+  VM, so it takes a few seconds, and nothing you log in to stays logged in.
 
 Omarchy has no way for a plugin to declare key bindings or window rules, so
 each option edits your own Hyprland config: Keys adds a block to
@@ -422,12 +430,14 @@ one launch.
 
 ## Uninstall
 
-Close the VM windows first, then turn off Keys and Coloured borders, so the
-blocks come out of your Hyprland config, and remove the rest:
+Close the VM windows first, then turn off Keys, Coloured borders and Default
+browser, so the blocks come out of your Hyprland config and your old browser
+is the default again, and remove the rest:
 
 ```bash
 ~/.config/omarchy/plugins/jampick.dispvm/bin/dispvm keys off
 ~/.config/omarchy/plugins/jampick.dispvm/bin/dispvm borders off
+~/.config/omarchy/plugins/jampick.dispvm/bin/dispvm default-browser off
 omarchy plugin disable jampick.dispvm
 podman rm -f $(podman ps -aq --filter label=org.omarchy.plugin=jampick.dispvm)
 podman network rm $(podman network ls -q --filter label=org.omarchy.plugin=jampick.dispvm)
@@ -466,6 +476,7 @@ dispvm vpn add [PATH...]
 dispvm vpn option KEY VALUE | import [ARGS]
 dispvm keys on|off|status [--json]
 dispvm borders on|off|status [--json]
+dispvm default-browser on|off|status [--json]
 ```
 
 `dispvm vpn pick` prints where the next launch would go. Settings live in
@@ -487,7 +498,7 @@ text, so a server name shaped like markup stays text.
 
 ```bash
 node test/model.test.js     # parsing and bounds, with real Proton output in test/fixtures
-bash test/run.test.sh       # output cap, settings, locations and random picks, setup, providers, vpn add
+bash test/run.test.sh       # output cap, settings, locations, setup, providers, vpn add, keys, borders, default browser, launch stages
 ```
 
 `run.test.sh` puts a fake `podman` first on `PATH`, so it can never touch real
@@ -508,6 +519,7 @@ Model.js              pure parsing and formatting (Node-testable)
 i18n/en.json          strings
 bin/dispvm            launcher, networks, exits, settings, provider dispatch, setup
 bin/dispvm-run        output cap between commands and the shell
+bin/dispvm-browser    what a link runs when Default browser is on
 providers/README.md   the provider contract
 providers/proton/     Proton through its installed library
 providers/wireguard/  WireGuard config files

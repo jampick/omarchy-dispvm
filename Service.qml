@@ -88,10 +88,11 @@ Item {
 
   // The Keys and Coloured borders options: bin/dispvm writes or removes its
   // marked block in ~/.config/hypr and reloads Hyprland. Lines the user wrote
-  // by hand ("hand") are theirs, so the switch does nothing then.
+  // by hand ("hand") are theirs, so the switch does nothing then. "browser"
+  // makes the disposable browser the desktop's default, and back.
   readonly property bool desktopBusy: desktopProc.running
   function toggleDesktop(option) {
-    if (desktopProc.running || (option !== "keys" && option !== "borders")) return
+    if (desktopProc.running || ["keys", "borders", "browser"].indexOf(option) === -1) return
     var state = status.desktop[option]
     if (state === "hand") return
     var next = JSON.parse(JSON.stringify(status))
@@ -99,7 +100,7 @@ Item {
     status = next
     lastError = ""
     lastErrorMessage = ""
-    desktopProc.command = [root.runner, root.dispvm, option, state === "on" ? "off" : "on", "--json"]
+    desktopProc.command = [root.runner, root.dispvm, option === "browser" ? "default-browser" : option, state === "on" ? "off" : "on", "--json"]
     desktopProc.running = true
   }
   function cycleProvider(step) {

@@ -113,6 +113,7 @@ Panel {
     r.push({ kind: "header", text: strings.t("section.desktop") })
     r.push({ kind: "desktop", option: "keys" })
     r.push({ kind: "desktop", option: "borders" })
+    r.push({ kind: "desktop", option: "browser" })
     if (svc.vms.length > 0) {
       r.push({ kind: "header", text: strings.t("section.running") })
       for (var i = 0; i < svc.vms.length; i++) r.push({ kind: "vm", vm: svc.vms[i] })
@@ -308,9 +309,12 @@ Panel {
       break
     case "desktop":
       var dstate = st.desktop[row.option]
-      v.glyph = row.option === "keys" ? "\u{F030C}" : "\u{F00CE}"
+      v.glyph = row.option === "keys" ? "\u{F030C}" : row.option === "borders" ? "\u{F00CE}" : "\u{F059F}"
       v.label = strings.t("desktop." + row.option)
-      v.detail = dstate === "hand" ? strings.t("desktop." + row.option + ".hand") : strings.t("desktop." + row.option + ".detail")
+      v.detail = dstate === "hand" ? strings.t("desktop." + row.option + ".hand")
+        // With the default browser disposable too, Super+Shift+B is no longer the normal one.
+        : row.option === "keys" && st.desktop.browser === "on" ? strings.t("desktop.keys.detail.allDisposable")
+        : strings.t("desktop." + row.option + ".detail")
       v.toggle = true
       v.checked = dstate !== "off"
       v.busy = svc.desktopBusy

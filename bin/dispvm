@@ -23,6 +23,9 @@
 #                       block in ~/.config/hypr/bindings.lua (backed up first)
 #   dispvm borders on|off|status [--json]
 #                       the red and purple borders, the same way in hyprland.lua
+#   dispvm default-browser on|off|status [--json]
+#                       open links (and Super+Shift+B) in a disposable browser;
+#                       off puts the previous default browser back
 #
 # Every VM gets a network of its own: an internal podman network with no route
 # anywhere, holding only the VM, the relay for its window and its exit. The
@@ -711,6 +714,69 @@ hypr_option() { # option on|off|status [--json]
     ping_shell
 }
 
+# --- the disposable browser as the default browser --------------------------------
+#
+# Omarchy keeps the default browser in mimeapps.list and opens links, and
+# Super+Shift+B, through omarchy-launch-browser, which runs the first word of
+# that entry's Exec line. So "on" writes a desktop entry whose Exec is
+# bin/dispvm-browser and makes it the default the way omarchy-default-browser
+# does; the browser it replaces is kept in the settings and comes back with
+# "off". Omarchy's web apps need a Chromium-based default and otherwise use
+# Chrome or Chromium, so they keep working outside the VM.
+
+BROWSER_ID=jampick.dispvm-browser.desktop
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+
+default_browser() {
+    if command -v omarchy-cmd-default-browser >/dev/null; then omarchy-cmd-default-browser 2>/dev/null || true
+    else env -u BROWSER XDG_CURRENT_DESKTOP= xdg-settings get default-web-browser 2>/dev/null || true; fi
+}
+set_default_browser() { env -u BROWSER XDG_CURRENT_DESKTOP= xdg-settings set default-web-browser "$1" >/dev/null 2>&1; }
+browser_state() { [ "$(default_browser)" = "$BROWSER_ID" ] && echo on || echo off; }
+
+default_browser_option() { # on|off|status [--json]
+    local act=${1:-status} json=false
+    [ "${2:-}" = --json ] && json=true
+    local state; state="$(browser_state)"
+    case "$act" in
+        status) if $json; then hypr_answer true true "$state" false ""; else echo "$state"; fi; return 0 ;;
+        on|off) ;;
+        *) die "dispvm default-browser on|off|status" ;;
+    esac
+    command -v xdg-settings >/dev/null || { hypr_answer "$json" false "$state" false "xdg-settings is missing, so the default browser cannot be changed." no-xdg; return; }
+    if [ "$act" = "$state" ]; then hypr_answer "$json" true "$state" false "Already $state."; return; fi
+    if [ "$act" = on ]; then
+        local exe="$HERE/bin/dispvm-browser"
+        [[ "$exe" =~ ^[A-Za-z0-9._/@+-]+$ ]] || { hypr_answer "$json" false off false "The plugin's path has characters a desktop entry cannot carry." bad-path; return; }
+        local prev; prev="$(default_browser)"
+        [[ "$prev" =~ ^[A-Za-z0-9._-]{1,128}\.desktop$ ]] && [ "$prev" != "$BROWSER_ID" ] || prev=""
+        update_settings '.previousBrowser = $p' --arg p "$prev"
+        mkdir -p "$APPS_DIR"
+        cat > "$APPS_DIR/$BROWSER_ID" <<DESKTOP
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Disposable browser
+Comment=Open links in a throwaway micro VM (Disposable VM plugin)
+Exec=$exe %U
+Icon=web-browser
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;
+DESKTOP
+        set_default_browser "$BROWSER_ID" || { hypr_answer "$json" false off false "xdg-settings could not set the default browser." xdg-failed; return; }
+        hypr_answer "$json" true on true "Links and Super+Shift+B now open a disposable browser.${prev:+ $prev comes back when this is turned off.}"
+    else
+        local prev; prev="$(setting previousBrowser)"
+        [[ "$prev" =~ ^[A-Za-z0-9._-]{1,128}\.desktop$ ]] || prev=chromium.desktop
+        set_default_browser "$prev" || { hypr_answer "$json" false on false "xdg-settings could not set $prev back as the default browser." xdg-failed; return; }
+        rm -f "$APPS_DIR/$BROWSER_ID"
+        update_settings 'del(.previousBrowser)'
+        hypr_answer "$json" true off true "The default browser is $prev again."
+    fi
+    ping_shell
+}
+
 # --- networks and exits -----------------------------------------------------------
 #
 # All of this runs with the network lock held on fd 9. A container's conmon
@@ -989,10 +1055,10 @@ status_json() {
         --argjson loc "$loc" --argjson vms "$vms" --argjson starting "$(starting_json)" \
         --argjson providers "$(providers_json)" --arg provider "$prov" \
         --arg color "$(theme_color)" --arg scheme "$(theme_scheme)" \
-        --arg keys "$(hypr_state keys)" --arg borders "$(hypr_state borders)" \
+        --arg keys "$(hypr_state keys)" --arg borders "$(hypr_state borders)" --arg browser "$(browser_state)" \
         '{settings: $settings, doctor: $doctor, location: (if $loc then $loc + {provider: $provider} else null end), vms: $vms,
           starting: $starting, providers: $providers, provider: $provider, theme: {color: $color, scheme: $scheme},
-          desktop: {keys: $keys, borders: $borders}}'
+          desktop: {keys: $keys, borders: $borders, browser: $browser}}'
 }
 
 # Podman label values: one line, bounded.
@@ -1233,6 +1299,7 @@ case "${1:-}" in
             *) die "dispvm vpn add|providers|status|locations|select|pick|option|import" ;;
         esac ;;
     keys|borders) hypr_option "$1" "${2:-status}" "${3:-}" ;;
+    default-browser) default_browser_option "${2:-status}" "${3:-}" ;;
     -h|--help|"") awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0" ;;
     *) die "unknown command $1 (dispvm --help)" ;;
 esac

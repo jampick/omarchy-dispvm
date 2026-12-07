@@ -48,7 +48,7 @@ function emptyStatus() {
     location: null,
     vms: [],
     starting: 0,
-    desktop: { keys: "off", borders: "off" },
+    desktop: { keys: "off", borders: "off", browser: "off" },
     theme: { color: "", scheme: "dark" }
   }
 }
@@ -128,6 +128,7 @@ function parseStatus(text) {
   var desk = raw.desktop || {}
   s.desktop.keys = DESKTOP_STATES.indexOf(desk.keys) !== -1 ? desk.keys : "off"
   s.desktop.borders = DESKTOP_STATES.indexOf(desk.borders) !== -1 ? desk.borders : "off"
+  s.desktop.browser = desk.browser === "on" ? "on" : "off"
 
   var th = raw.theme || {}
   s.theme.color = /^#[0-9a-fA-F]{6}$/.test(String(th.color || "")) ? th.color : ""

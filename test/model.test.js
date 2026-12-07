@@ -175,9 +175,9 @@ eq('no stage, no text', M.stageText({ stage: '' }), null)
 eq('a percentage over 100 is dropped', M.parseStarting({ id: 'eeeeeeee', stage: 'tor', percent: 400 }).percent, -1)
 
 // --- Keys and Coloured borders ---
-eq('desktop options default to off', M.parseStatus('{}').desktop, { keys: 'off', borders: 'off' })
-eq('hand-written is its own state', M.parseStatus('{"desktop":{"keys":"hand","borders":"on"}}').desktop, { keys: 'hand', borders: 'on' })
-eq('anything else is off', M.parseStatus('{"desktop":{"keys":true,"borders":"yes"}}').desktop, { keys: 'off', borders: 'off' })
+eq('desktop options default to off', M.parseStatus('{}').desktop, { keys: 'off', borders: 'off', browser: 'off' })
+eq('hand-written is its own state', M.parseStatus('{"desktop":{"keys":"hand","borders":"on","browser":"on"}}').desktop, { keys: 'hand', borders: 'on', browser: 'on' })
+eq('anything else is off', M.parseStatus('{"desktop":{"keys":true,"borders":"yes","browser":"hand"}}').desktop, { keys: 'off', borders: 'off', browser: 'off' })
 
 console.log()
 if (fail === 0) console.log('ALL PASS')

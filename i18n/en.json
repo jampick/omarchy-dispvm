@@ -112,5 +112,8 @@
   "desktop.keys.hand": "Set by hand in ~/.config/hypr/bindings.lua. The panel leaves those lines alone.",
   "desktop.borders": "Coloured borders",
   "desktop.borders.detail": "Red around disposable windows, purple around Tor Browser",
-  "desktop.borders.hand": "Set by hand in ~/.config/hypr/hyprland.lua. The panel leaves that line alone."
+  "desktop.borders.hand": "Set by hand in ~/.config/hypr/hyprland.lua. The panel leaves that line alone.",
+  "desktop.browser": "Default browser",
+  "desktop.browser.detail": "Links from other apps, and Super+Shift+B, open in a disposable browser. Off puts your previous browser back.",
+  "desktop.keys.detail.allDisposable": "Super+Shift+Enter a disposable browser, Super+Ctrl+Shift+Enter this panel"
 }

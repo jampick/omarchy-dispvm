@@ -12,6 +12,9 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 # one on the screen of whoever runs the tests.
 unset WAYLAND_DISPLAY DISPLAY
 export XDG_CONFIG_HOME="$tmp/config" HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/run"
+# The session may export these pointing into the real home; the default
+# browser test writes a desktop entry under XDG_DATA_HOME.
+export XDG_DATA_HOME="$tmp/home/.local/share" XDG_STATE_HOME="$tmp/home/.local/state" XDG_CACHE_HOME="$tmp/home/.cache" XDG_DATA_DIRS="$tmp/share"
 mkdir -p "$HOME/.local/state/omarchy/current/theme" "$XDG_RUNTIME_DIR"
 theme="$HOME/.local/state/omarchy/current/theme"
 # No shell to ping, and a podman that knows no containers: these tests must
@@ -256,7 +259,7 @@ export HYPRLAND_INSTANCE_SIGNATURE=fake-test-instance
 baks() { ls "$hy" | grep -c "^$1.bak\." ; }
 eq 'keys are off on a fresh install' "$("$dispvm" keys status)" off
 eq 'and so are borders' "$("$dispvm" borders status)" off
-eq 'status carries both' "$("$dispvm" status | jq -c .desktop)" '{"keys":"off","borders":"off"}'
+eq 'status carries all three' "$("$dispvm" status | jq -c .desktop)" '{"keys":"off","borders":"off","browser":"off"}'
 out="$("$dispvm" keys on --json)"
 eq 'keys on' "$(jq -c '{ok, state, changed}' <<< "$out")" '{"ok":true,"state":"on","changed":true}'
 eq 'one marked block' "$(grep -c '^-- BEGIN jampick.dispvm keys (managed by the Disposable VM panel)$' "$hy/bindings.lua")/$(grep -c '^-- END jampick.dispvm keys$' "$hy/bindings.lua")" 1/1
@@ -360,6 +363,43 @@ cp "$tmp/hyprland.orig" "$hy/hyprland.lua"
 rm -rf "$HOME/.config/omarchy"
 unset HYPRLAND_INSTANCE_SIGNATURE
 
+# --- the disposable browser as the default browser ---
+# A fake xdg-settings keeps the default in the temporary mimeapps.list, where
+# Omarchy's omarchy-cmd-default-browser (when installed) reads it back.
+cat > "$tmp/bin/xdg-settings" <<EOF2
+#!/bin/sh
+f="\$XDG_CONFIG_HOME/mimeapps.list"
+case "\$1 \$2" in
+  "get default-web-browser") sed -n 's/^x-scheme-handler\/http=//p' "\$f" 2>/dev/null | cut -d';' -f1 ;;
+  "set default-web-browser") printf '[Default Applications]\nx-scheme-handler/http=%s\nx-scheme-handler/https=%s\n' "\$3" "\$3" > "\$f" ;;
+  *) exit 1 ;;
+esac
+EOF2
+chmod +x "$tmp/bin/xdg-settings"
+"$tmp/bin/xdg-settings" set default-web-browser firefox.desktop
+mkdir -p "$HOME/.local/share/applications"
+printf '[Desktop Entry]\nType=Application\nName=Firefox\nExec=sh %%u\n' > "$HOME/.local/share/applications/firefox.desktop"
+eq 'not the default browser to begin with' "$("$dispvm" default-browser status)/$("$dispvm" status | jq -r .desktop.browser)" off/off
+eq 'default-browser on' "$("$dispvm" default-browser on --json | jq -c '{ok, state, changed}')" '{"ok":true,"state":"on","changed":true}'
+entry="$HOME/.local/share/applications/jampick.dispvm-browser.desktop"
+eq 'a desktop entry that runs dispvm-browser' "$(grep -c "^Exec=$here/bin/dispvm-browser %U$" "$entry")" 1
+eq 'set as the default' "$("$dispvm" default-browser status)" on
+eq 'the previous one is remembered' "$("$dispvm" settings | jq -r .previousBrowser)" firefox.desktop
+eq 'on twice changes nothing' "$("$dispvm" default-browser on --json | jq -c '{ok, changed}')/$("$dispvm" settings | jq -r .previousBrowser)" '{"ok":true,"changed":false}/firefox.desktop'
+eq 'off puts it back' "$("$dispvm" default-browser off --json | jq -c '{ok, state}')/$("$tmp/bin/xdg-settings" get default-web-browser)" '{"ok":true,"state":"off"}/firefox.desktop'
+eq 'and removes the entry' "$([ -e "$entry" ] && echo left || echo gone)/$("$dispvm" settings | jq -r '.previousBrowser // "none"')" gone/none
+rm -f "$XDG_CONFIG_HOME/mimeapps.list"
+"$dispvm" default-browser on >/dev/null; "$dispvm" default-browser off >/dev/null
+eq 'with nothing to go back to, Chromium' "$("$tmp/bin/xdg-settings" get default-web-browser)" chromium.desktop
+# The launcher a link reaches: the first http(s) URL, flags dropped, --help silent.
+printf '#!/bin/sh\necho "$*"\n' > "$tmp/fakedispvm"; chmod +x "$tmp/fakedispvm"
+mkdir -p "$tmp/dbb"; cp "$here/bin/dispvm-browser" "$tmp/dbb/"; cp "$tmp/fakedispvm" "$tmp/dbb/dispvm"
+eq 'a link opens in a new VM' "$("$tmp/dbb/dispvm-browser" --incognito https://example.org/a 'https://example.org/b')" 'launch https://example.org/a'
+eq 'no link, a blank one' "$("$tmp/dbb/dispvm-browser" --new-window)" launch
+eq 'not a web link, a blank one' "$("$tmp/dbb/dispvm-browser" file:///etc/passwd)" launch
+eq '--help starts nothing' "$("$tmp/dbb/dispvm-browser" --help)" ''
+rm -f "$tmp/bin/xdg-settings"
+
 # --- a launch shows what it is doing until its window maps ---
 # Everything a launch touches is faked in its own bin folder: podman (networks,
 # exits, the relay and the VM), waypipe (a socket), notify-send (a log). The
@@ -397,7 +437,7 @@ cat > "$lb/waypipe" <<'EOF2'
 case "$*" in *--help*) echo "--secctx"; exit 0 ;; esac
 sock=""; while [ $# -gt 0 ]; do [ "$1" = -s ] && sock=$2; shift; done
 [ -n "$sock" ] || exit 1
-exec python3 -c 'import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(60)' "$sock"
+exec /usr/bin/python3 -I -c 'import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(60)' "$sock"
 EOF2
 printf '#!/bin/sh\nprintf "%%s|" "$@" >> "%s"; echo >> "%s"\n' "$lt/notify.log" "$lt/notify.log" > "$lb/notify-send"
 chmod +x "$lb"/*
