@@ -1,1 +1,105 @@
-{"settings":{"engine":"chromium","vpn":false,"provider":"proton","ramMib":4096,"cpus":4},"doctor":{"podman":true,"krun":true,"waypipe":true,"secctx":true,"images":true,"protonLib":true,"ready":true},"vpn":{"provider":"proton","group":"CH","item":"Zurich","label":"Zurich, Switzerland","server":"CH#466","chosen":"2026-12-06T22:19:27-08:00"},"tunnelUp":true,"vms":[],"theme":{"color":"#302419","scheme":"dark"}}
+{
+  "settings": {
+    "engine": "chromium",
+    "vpn": true,
+    "provider": "auto",
+    "ramMib": 4096,
+    "cpus": 4,
+    "providerOptions": {
+      "proton": {
+        "netshield": "1"
+      }
+    }
+  },
+  "doctor": {
+    "podman": true,
+    "krun": true,
+    "waypipe": true,
+    "secctx": true,
+    "images": true,
+    "tun": true,
+    "ready": true
+  },
+  "vpn": {
+    "provider": "wireguard",
+    "exit": "wireguard",
+    "group": "mullvad",
+    "item": "se-sto-wg-001",
+    "label": "Stockholm 1",
+    "server": "se-sto-wg-001",
+    "chosen": "2026-12-01T12:00:00+00:00"
+  },
+  "tunnelUp": true,
+  "vms": [],
+  "providers": [
+    {
+      "contract": 1,
+      "name": "Proton VPN",
+      "order": 10,
+      "exit": "wireguard",
+      "fastest": true,
+      "options": [
+        {
+          "key": "netshield",
+          "label": "NetShield",
+          "help": "Proton's DNS filter inside the tunnel.",
+          "type": "choice",
+          "default": "2",
+          "choices": [
+            {
+              "value": "0",
+              "label": "Off"
+            },
+            {
+              "value": "1",
+              "label": "Malware"
+            },
+            {
+              "value": "2",
+              "label": "Malware, ads, trackers"
+            }
+          ]
+        }
+      ],
+      "id": "proton",
+      "ready": false,
+      "reason": "signed-out",
+      "message": "the Proton VPN CLI is not signed in (run: protonvpn signin)"
+    },
+    {
+      "contract": 1,
+      "name": "WireGuard config files",
+      "order": 20,
+      "exit": "wireguard",
+      "fastest": false,
+      "import": {
+        "label": "Add WireGuard configs"
+      },
+      "options": [],
+      "id": "wireguard",
+      "ready": true,
+      "reason": "",
+      "message": ""
+    },
+    {
+      "contract": 1,
+      "name": "OpenVPN config files",
+      "order": 30,
+      "exit": "openvpn",
+      "fastest": false,
+      "import": {
+        "label": "Add OpenVPN configs"
+      },
+      "options": [],
+      "id": "openvpn",
+      "ready": false,
+      "reason": "no-configs",
+      "message": "no OpenVPN configs in /home/me/.config/dispvm/openvpn yet"
+    }
+  ],
+  "provider": "wireguard",
+  "theme": {
+    "color": "#1a1b26",
+    "scheme": "dark"
+  }
+}

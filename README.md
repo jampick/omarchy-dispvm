@@ -3,9 +3,10 @@
 A bar widget and a key binding that open a browser inside a throwaway micro VM.
 The browser shows up as a normal window with a red border and a `[DISP]` title.
 Close the window and the VM is gone: no profile, no cookies, no history, no
-cache. Each launch can go out over the open web or through a VPN, and the panel
-changes the Proton VPN country and city without touching the machine's own
-Proton connection.
+cache. Each launch can go out over the open web or through a VPN of its own,
+separate from whatever VPN the machine itself uses. Proton, any WireGuard config
+files and any OpenVPN config files work out of the box, and other VPNs can be
+added as a small provider program.
 
 Plugin id `jampick.dispvm`. Tested on Omarchy with Hyprland, podman 5, krun 1.31,
 libkrun 1.19 and waypipe 0.11.
@@ -15,11 +16,14 @@ libkrun 1.19 and waypipe 0.11.
 - **Launch** from a key (`dispvm launch`), from the bar (right click the icon),
   or from the panel (left click, then Enter on the first row).
 - **Browser**: Chromium (the default) or Firefox, both from Arch inside the VM.
-- **VPN per launch**: off means the open exit, on means the tunnel. Providers
-  are pluggable; Proton and "WireGuard config file" ship with it.
-- **Location**: the panel lists the countries your Proton plan can use, the one
-  in use first, then that country's cities with their lowest load, plus
-  "Fastest in <country>".
+- **VPN per launch**: off means the open exit, on means the tunnel. The provider
+  is picked automatically (the first one that is set up) or by hand in the panel.
+- **Location**: with Proton, the countries your plan can use, the one in use
+  first, then that country's cities with their lowest load, plus "Fastest in
+  <country>". With config files, one entry per file, grouped by folder.
+- **Provider options**: whatever the provider declares shows up as a row. Proton
+  has one, NetShield, which defaults to the highest level (malware, ads and
+  trackers blocked).
 - **Running VMs** are listed in the panel with a close button; the bar icon
   shows how many are up.
 - **Theme**: Chromium takes the current Omarchy theme colour and light or dark
@@ -47,11 +51,11 @@ no route anywhere. It has two ways out, both containers:
 | Exit | Address | What it does |
 |---|---|---|
 | open | `.3` | squid; any public site on ports 80 and 443. Refuses RFC 1918, CGNAT and Tailscale (100.64/10), link-local and loopback, so a page cannot reach your router, NAS or tailnet. Keeps no access log. |
-| vpn | `.4` | wireproxy; a userspace WireGuard tunnel exposed as an HTTP proxy. No privileges and no change to the host's network. Names resolve inside the tunnel. |
+| vpn | `.4` | For WireGuard: wireproxy, a userspace tunnel exposed as an HTTP proxy, with no privileges and no change to the host's network. For OpenVPN: openvpn and tinyproxy in a container with its own tun device and a kill switch (below). Names resolve inside the tunnel either way. |
 
 With the VPN on and the tunnel down, the VM has no network at all. I tested that
-with a config pointing at a dead endpoint: requests time out, nothing leaks out
-the open exit.
+with a WireGuard config pointing at a dead endpoint, and by stopping an OpenVPN
+test server mid-session: requests fail, nothing leaks out the open exit.
 
 ## The browser template
 
@@ -89,10 +93,17 @@ To see what is in force, launch one and open `chrome://policy` (or
 
 ## VPN providers
 
-A provider is an executable in `providers/` that answers five commands with
-JSON: `info`, `status`, `locations`, `select GROUP [ITEM]` (writes a WireGuard
-config to `$DISPVM_WG_OUT`, mode 600) and `refresh`. Adding another VPN means
-adding one file there; the panel lists whatever it finds.
+Each provider is a directory with a `provider` program in it that answers a
+few commands with JSON (`describe`, `status`, `locations`, `select`, `refresh`,
+and `import` if it has one). The contract is in
+[providers/README.md](providers/README.md). Your own go in
+`~/.config/dispvm/providers/<id>/` and are found the same way as the built-in
+ones; the panel draws their name, options and "Add ..." row from what they
+declare. Nothing in the panel knows about Proton.
+
+The provider setting defaults to `auto`: the first one that is ready, Proton
+(10), then WireGuard files (20), then OpenVPN files (30). Without the Proton
+library, or signed out, Proton says so and steps aside.
 
 ### Proton
 
@@ -111,9 +122,17 @@ password. You have to be signed in with `protonvpn signin` once.
   private key is derived from it by the library. So the VM tunnel never shares a
   key with your machine's Proton connection, and both can even use the same
   server.
+- **NetShield** is a feature of the certificate, so it is passed to
+  `fetch_certificate` as `Features(netshield=N)`: 0 off, 1 malware, 2 malware,
+  ads and trackers (the default here). Changing it in the panel gets a new key
+  and certificate and restarts only the VPN exit. Level 2 makes Proton's DNS at
+  10.2.0.1 answer "no such host" for ad domains; I checked `doubleclick.net`
+  and `pagead2.googlesyndication.com` through the exit at 0 (they answer) and
+  at 2 (they don't). A blocked page takes about 15 seconds to give up, since
+  wireproxy waits out the lookup.
 - **Config**: the fastest server in the chosen city (or country) becomes a
-  wireproxy config in `~/.config/dispvm/vpn/active.conf`, mode 600. Only the VPN
-  exit container restarts; VMs already on the tunnel move with it.
+  wireproxy config in `~/.config/dispvm/vpn/active/wg.conf`, mode 600. Only the
+  VPN exit container restarts; VMs already on the tunnel move with it.
 - **Renewal**: certificates last 7 days. Every VPN launch renews it when less
   than a day is left. Offline with a still-valid certificate is fine.
 
@@ -121,16 +140,62 @@ It never runs `protonvpn connect`, never touches NetworkManager, and leaves your
 whole-machine connection and kill switch alone. The VM tunnel counts as one more
 device connection on your Proton plan.
 
-The key and its expiry live in `~/.config/dispvm/proton/credentials.json`, mode
-600. Delete that file to get a new key on the next launch.
+The key, its expiry and the NetShield level it was issued for live in
+`~/.config/dispvm/proton/credentials.json`, mode 600. Delete that file to get a
+new key on the next launch.
 
-### WireGuard config file
+### WireGuard config files (any VPN)
 
-`providers/wireguard` makes every `.conf` in `~/.config/dispvm/wireguard/` a
-location. That covers Mullvad, IVPN, a Proton config downloaded from the
-website, or your own server. "Add a WireGuard config" in the panel opens a
-terminal where you paste one; nothing you paste is echoed, and it is saved mode
-600. From a shell: `dispvm vpn import`.
+Most VPNs let you download WireGuard configs from their website: Mullvad, IVPN,
+AirVPN, Windscribe, Proton, or your own server. `providers/wireguard` makes each
+`.conf` in `~/.config/dispvm/wireguard/` a location:
+
+```
+~/.config/dispvm/wireguard/home.conf                     "Config files" > home
+~/.config/dispvm/wireguard/mullvad/se-sto-wg-001.conf    mullvad > se-sto-wg-001
+```
+
+One folder per VPN keeps the picker tidy: the folders are the groups, the files
+inside are the locations. The name shown is the file name without `.conf`,
+unless the file has a comment line `# Name = Stockholm 1` (or `# Name:`).
+
+To add them, use "Add WireGuard configs" in the panel or `dispvm vpn import`
+(with WireGuard as the provider), which opens a prompt. Type the path of a
+`.conf`, a folder of them or the `.zip` your VPN gave you; a folder or zip
+becomes a group named after it. Or paste a config: echo is off while you paste
+and it asks for a name after. From a shell you can also pass paths directly:
+
+```bash
+~/.config/omarchy/plugins/jampick.dispvm/providers/wireguard/provider import ~/Downloads/mullvad_wireguard_linux_all.zip
+```
+
+Files are copied mode 600 and never printed. When you pick one, only the keys
+wireproxy understands are copied into the tunnel config, so `PostUp` and the
+like never run. A config with no `DNS` line gets 9.9.9.9, reached through the
+tunnel.
+
+### OpenVPN config files
+
+Some VPNs only hand out `.ovpn` files. `providers/openvpn` works like the
+WireGuard one, with `.ovpn` files in `~/.config/dispvm/openvpn/` (and folders
+inside it), and "Add OpenVPN configs" in the panel. Certificates and keys must
+be inline in the file (`<ca>...</ca>`), which is how providers ship them.
+
+If the configs say `auth-user-pass`, put your VPN username and password (not
+your account password, most VPNs give you separate ones for OpenVPN) in
+`~/.config/dispvm/openvpn/auth.txt`, or in the folder's own `auth.txt`. The
+import prompt offers to do that; the password is read without echo and the
+file is mode 600. `dispvm vpn import --auth [FOLDER]` does it again later.
+
+The OpenVPN exit needs no root. It runs in its own container with a tun device
+and `NET_ADMIN` that only apply to that container's network namespace. Before
+openvpn starts, an nftables rule there drops everything going out except the
+tunnel and the VPN server's own address and port. Lines in the config that
+would run commands (`up`, `script-security`, `plugin` and so on) are removed.
+I tested it against an OpenVPN server in a local container: pages load through
+the tunnel, and once the server is stopped nothing leaves, not even by asking
+for the container's own network interface. Data channel offload is turned off,
+since a rootless container cannot drive the kernel module.
 
 ## Requirements
 
@@ -138,7 +203,8 @@ terminal where you paste one; nothing you paste is echoed, and it is saved mode
   (`/dev/kvm`).
 - `waypipe` 0.10 or newer, for `--secctx` (`pacman -S waypipe`).
 - `jq` and `notify-send` (both part of Omarchy).
-- For Proton: `proton-vpn-cli`, signed in.
+- For Proton: `proton-vpn-cli`, signed in. Not needed for the other providers.
+- For OpenVPN: `/dev/net/tun` (there on any normal kernel).
 - About 3 GB of disk for the images.
 
 The panel says what is missing and offers to build the images.
@@ -179,7 +245,7 @@ panel last set (browser, VPN on or off, location); `--vpn`, `--no-vpn` and
 omarchy plugin disable jampick.dispvm
 podman rm -f dispvm-exit-open dispvm-exit-vpn
 podman network rm dispvm-jail dispvm-out
-podman rmi localhost/dispvm-browser localhost/dispvm-proxy localhost/dispvm-vpn
+podman rmi localhost/dispvm-browser localhost/dispvm-proxy localhost/dispvm-vpn localhost/dispvm-openvpn
 rm -rf ~/.config/dispvm ~/.config/omarchy/plugins/jampick.dispvm
 ```
 
@@ -202,7 +268,8 @@ click refreshes.
 dispvm launch [--vpn|--no-vpn] [-e chromium|firefox] [URL]
 dispvm list | stop ID|all | status | doctor | theme
 dispvm settings | set engine|vpn|provider|ramMib|cpus VALUE
-dispvm vpn providers|status|locations|select GROUP [ITEM]|restart|stop|import
+dispvm vpn providers [--fresh] | status | locations | select GROUP [ITEM]
+dispvm vpn option KEY VALUE | restart | stop | import [ARGS]
 dispvm build
 ```
 
@@ -212,8 +279,8 @@ it fails.
 
 ## Nothing unbounded reaches the shell
 
-The Proton location list is built from data Proton serves over the network,
-and the bar's shell process is long-lived. Every command the panel runs goes
+A provider can be any program, its location list can come from a VPN service
+over the network, and the bar's shell process is long-lived. Every command the panel runs goes
 through `bin/dispvm-run`, which caps stdout and stderr at 64 KiB (256 KiB for
 providers) in a separate process. `Model.js` then checks every field's type and
 size before anything is shown, and all text is drawn as plain text, so a
@@ -223,11 +290,12 @@ server name shaped like markup stays text.
 
 ```bash
 node test/model.test.js     # parsing and bounds, with real Proton output in test/fixtures
-bash test/run.test.sh       # output cap, settings, theme, launcher input checks, WireGuard provider
+bash test/run.test.sh       # output cap, settings, theme, input checks, provider choice and options, WireGuard and OpenVPN providers
 ```
 
 `run.test.sh` puts a fake `podman` first on `PATH`, so it can never touch real
-containers. `test/look-panel.sh` draws the panel's content for a screenshot;
+containers, and a fake Proton provider that is never signed in, so it gives the
+same answers on a machine with or without Proton. `test/look-panel.sh` draws the panel's content for a screenshot;
 run it inside a headless compositor (instructions at the top of the file).
 
 ## Layout
@@ -240,11 +308,14 @@ Model.js              pure parsing and formatting (Node-testable)
 i18n/en.json          strings
 bin/dispvm            launcher, exits, settings, provider dispatch
 bin/dispvm-run        output cap between commands and the shell
-providers/proton      Proton through its installed library
-providers/wireguard   WireGuard config files
+providers/README.md   the provider contract
+providers/proton/     Proton through its installed library
+providers/wireguard/  WireGuard config files
+providers/openvpn/    OpenVPN config files
 image/browser/        browser image, start script, Chromium and Firefox policies
 image/proxy/          open exit (squid) and the window relay (socat)
-image/vpn/            VPN exit (wireproxy)
+image/vpn/            VPN exit for WireGuard (wireproxy)
+image/openvpn/        VPN exit for OpenVPN (openvpn, tinyproxy, nftables)
 hypr/dispvm.lua       border colours
 prototype/            the first version this grew from
 ```

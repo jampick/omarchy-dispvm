@@ -14,10 +14,35 @@ const eq = (label, got, want) => {
 const st = M.parseStatus(read('status.json'))
 eq('status.valid', st.valid, true)
 eq('status.engine', st.settings.engine, 'chromium')
-eq('status.provider', st.settings.provider, 'proton')
+eq('status.provider setting', st.settings.provider, 'auto')
+eq('status.provider in use', st.provider, 'wireguard')
 eq('status.ready', st.doctor.ready, true)
-eq('status.vpn.label', st.vpn.label, 'Zurich, Switzerland')
-eq('status.theme', st.theme, { color: '#302419', scheme: 'dark' })
+eq('status.vpn.label', st.vpn.label, 'Stockholm 1')
+
+// --- providers, as each declares itself ---
+eq('three providers', st.providers.map(p => p.id), ['proton', 'wireguard', 'openvpn'])
+const proton = M.findProvider(st, 'proton')
+eq('proton not ready keeps its reason', [proton.ready, proton.reason], [false, 'signed-out'])
+eq('proton declares netshield', proton.options.map(o => o.key), ['netshield'])
+eq('netshield default is 2', proton.options[0].def, '2')
+eq('saved option value wins', M.optionValue(st, 'proton', proton.options[0]), '1')
+eq('option label', M.optionLabel(proton.options[0], '2'), 'Malware, ads, trackers')
+eq('next choice wraps', M.nextChoice(proton.options[0], '2', 1), '0')
+eq('previous choice wraps', M.nextChoice(proton.options[0], '0', -1), '2')
+eq('wireguard has an import label', M.findProvider(st, 'wireguard').importLabel, 'Add WireGuard configs')
+eq('openvpn uses the openvpn exit', M.findProvider(st, 'openvpn').exit, 'openvpn')
+eq('only proton offers fastest', st.providers.filter(p => p.fastest).map(p => p.id), ['proton'])
+const bad = M.parseProvider({ id: 'x', name: 'X', options: [
+  { key: 'Bad Key', type: 'choice', choices: [{ value: '1' }] },
+  { key: 'mode', type: 'text' },
+  { key: 'level', type: 'choice', default: '9', choices: [{ value: 'a;b' }, { value: 'hi', label: '<b>x</b>' }] },
+] })
+eq('bad option keys, types and values dropped', bad.options.map(o => [o.key, o.choices.map(c => c.value)]), [['level', ['hi']]])
+eq('a default that is not a choice falls back', bad.options[0].def, 'hi')
+eq('provider without a usable id dropped', M.parseProvider({ id: '../x', name: 'n' }), null)
+eq('unknown reasons are not translated', M.isKnownReason('signed-out'), false)
+eq('generic reasons are', M.isKnownReason('no-configs'), true)
+eq('status.theme', st.theme, { color: '#1a1b26', scheme: 'dark' })
 
 eq('garbage is invalid', M.parseStatus('not json').valid, false)
 eq('empty is invalid', M.parseStatus('').valid, false)
@@ -38,8 +63,9 @@ for (let i = 0; i < 500; i++) many.vms.push({ id: ('0000000' + i.toString(16)).s
 eq('vm list is capped', M.parseStatus(JSON.stringify(many)).vms.length, 64)
 
 eq('bad theme colour dropped', M.parseStatus(JSON.stringify({ theme: { color: 'red; x', scheme: 'light' } })).theme, { color: '', scheme: 'light' })
-eq('bad provider name dropped', M.parseStatus(JSON.stringify({ settings: { provider: '../../bin/sh' } })).settings.provider, 'proton')
+eq('bad provider name dropped', M.parseStatus(JSON.stringify({ settings: { provider: '../../bin/sh' } })).settings.provider, 'auto')
 eq('vpn must be literally true', M.parseStatus(JSON.stringify({ settings: { vpn: 'true' } })).settings.vpn, false)
+eq('bad provider setting is auto', M.parseStatus(JSON.stringify({ settings: { provider: '../x' } })).settings.provider, 'auto')
 
 // --- locations (real Proton output, loads change daily) ---
 const loc = M.parseLocations(read('proton-locations.json'))
@@ -50,7 +76,7 @@ eq('Switzerland is there', ch.name, 'Switzerland')
 eq('Zurich is a city in it', ch.items.some(i => i.name === 'Zurich'), true)
 eq('loads are 0..100', loc.groups.every(g => g.load >= -1 && g.load <= 100), true)
 
-eq('provider failure keeps its reason', M.parseLocations('{"ok":false,"reason":"signed-out","message":"x"}'), { ok: false, reason: 'signed-out', groups: [] })
+eq('provider failure keeps its reason', M.parseLocations('{"ok":false,"reason":"signed-out","message":"x"}'), { ok: false, reason: 'signed-out', message: 'x', groups: [] })
 eq('garbage locations', M.parseLocations('<html>').ok, false)
 
 const hostile = M.parseLocations(JSON.stringify({ ok: true, groups: [
@@ -74,9 +100,9 @@ eq('filter by city', M.filterGroups(loc.groups, 'zurich').map(g => g.id), ['CH']
 eq('empty filter returns all', M.filterGroups(loc.groups, '  ').length, loc.groups.length)
 
 // --- results, reasons, setup ---
-eq('result ok', M.parseResult('{"provider":"proton","label":"Zurich, Switzerland"}'), { ok: true, reason: '', label: 'Zurich, Switzerland' })
-eq('result failure', M.parseResult('{"ok":false,"reason":"certificate"}'), { ok: false, reason: 'certificate' })
-eq('reason key known', M.reasonKey('signed-out'), 'reason.signed-out')
+eq('result ok', M.parseResult('{"provider":"proton","label":"Zurich, Switzerland"}'), { ok: true, reason: '', message: '', label: 'Zurich, Switzerland' })
+eq('result failure', M.parseResult('{"ok":false,"reason":"certificate"}'), { ok: false, reason: 'certificate', message: '' })
+eq('reason key known', M.reasonKey('no-auth'), 'reason.no-auth')
 eq('reason key unknown', M.reasonKey('$(rm -rf)'), 'reason.error')
 eq('setup all good', M.setupNeeds(st.doctor), [])
 eq('setup nothing', M.setupNeeds(M.emptyStatus().doctor), ['setup.podman', 'setup.krun', 'setup.waypipe'])
