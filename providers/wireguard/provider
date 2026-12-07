@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# WireGuard config files: a provider for the Disposable VM plugin (contract 1).
+#
+#   provider describe | status | locations | refresh
+#   provider select GROUP NAME     write a cleaned copy to $DISPVM_EXIT_DIR/wg.conf
+#   provider import [PATH...]      copy .conf files, folders of them, or a .zip;
+#                                  with no PATH, paste one in the terminal
+#
+# Any VPN that hands out WireGuard configs works: Mullvad, IVPN, AirVPN,
+# Windscribe, Proton's downloadable configs, your own server. They live in
+# $DISPVM_CONFIG_DIR/wireguard/ (~/.config/dispvm/wireguard):
+#
+#   wireguard/home.conf                    group "Config files", location "home"
+#   wireguard/mullvad/se-sto-wg-001.conf   group "mullvad"
+#
+# A location's name is the file name without .conf, unless the file has a
+# comment like "# Name = Stockholm 1" (or "# Name: ..."). The files are yours:
+# this provider only reads them, and copies the chosen one with nothing but the
+# keys wireproxy understands. It never prints a key.
+set -euo pipefail
+CONF="${DISPVM_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/dispvm}"
+DIR="$CONF/wireguard"
+
+fail() { jq -cn --arg r "$1" --arg m "$2" '{ok: false, ready: false, reason: $r, message: $m}'; exit "${3:-1}"; }
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9_.@+-]{1,64}$ && "$1" != .* ]]; }
+looks_like_wg() {
+    local k
+    for k in '^\[Interface\]' '^PrivateKey *=' '^Address *=' '^\[Peer\]' '^PublicKey *=' '^Endpoint *='; do
+        grep -Eiq "$k" "$1" || return 1
+    done
+}
+# "group<TAB>stem<TAB>display name" for every usable config.
+configs() {
+    [ -d "$DIR" ] || return 0
+    local f g stem name
+    for f in "$DIR"/*.conf "$DIR"/*/*.conf; do
+        [ -f "$f" ] || continue
+        stem="$(basename "$f" .conf)"
+        g="$(basename "$(dirname "$f")")"; [ "$(dirname "$f")" = "$DIR" ] && g=files
+        valid_name "$stem" && valid_name "$g" && looks_like_wg "$f" || continue
+        name="$(sed -nE 's/^[#;][[:space:]]*[Nn]ame[[:space:]]*[:=][[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "$f" | head -1 | tr -d '\000-\037<>' | cut -c1-64)"
+        printf '%s\t%s\t%s\n' "$g" "$stem" "${name:-$stem}"
+    done
+}
+conf_path() { if [ "$1" = files ]; then echo "$DIR/$2.conf"; else echo "$DIR/$1/$2.conf"; fi; }
+
+# The keys wireproxy reads, nothing else: no PostUp scripts, no Table, no
+# comments. A config with no DNS gets Quad9, which it reaches through the
+# tunnel; without a resolver wireproxy could not look up any name.
+clean_conf() {
+    awk '
+        function canon(k) {
+            if (k == "privatekey") return "PrivateKey"; if (k == "address") return "Address"; if (k == "dns") return "DNS"
+            if (k == "mtu") return "MTU"; if (k == "listenport") return "ListenPort"; if (k == "publickey") return "PublicKey"
+            if (k == "presharedkey") return "PresharedKey"; if (k == "endpoint") return "Endpoint"; if (k == "allowedips") return "AllowedIPs"
+            return "PersistentKeepalive"
+        }
+        /^[[:space:]]*\[/ {
+            sec = tolower($0); gsub(/[[:space:]\[\]]/, "", sec)
+            if (n) out[++n] = ""
+            out[++n] = (sec == "interface" ? "[Interface]" : "[Peer]")
+            if (sec == "interface") ihead = n
+            next
+        }
+        /^[[:space:]]*[#;]/ || !/=/ { next }
+        {
+            k = $0; sub(/=.*/, "", k); gsub(/[[:space:]]/, "", k); lk = tolower(k)
+            v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v)
+            if (v ~ /[^A-Za-z0-9+\/=.:,\[\] -]/) next
+            if (sec == "interface" && lk ~ /^(privatekey|address|dns|mtu|listenport)$/) { out[++n] = canon(lk) " = " v; if (lk == "dns") dns = 1 }
+            if (sec == "peer" && lk ~ /^(publickey|presharedkey|endpoint|allowedips|persistentkeepalive)$/) out[++n] = canon(lk) " = " v
+        }
+        END {
+            for (i = 1; i <= n; i++) { print out[i]; if (i == ihead && !dns) print "DNS = 9.9.9.9" }
+        }
+    ' "$1"
+}
+
+import_one() { # file [group]
+    local f=$1 g=${2:-files} stem dest
+    looks_like_wg "$f" || { echo "skipped $(basename "$f"): not a WireGuard config"; return 0; }
+    stem="$(basename "$f" .conf | tr -c 'A-Za-z0-9_.@+-' '-' | sed 's/^[.-]*//; s/-*$//' | cut -c1-64)"
+    valid_name "$stem" && valid_name "$g" || { echo "skipped $(basename "$f"): no usable name"; return 0; }
+    dest="$(conf_path "$g" "$stem")"; mkdir -p "$(dirname "$dest")"; chmod 700 "$(dirname "$dest")"
+    (umask 077; cp "$f" "$dest"); chmod 600 "$dest"
+    echo "added ${g}/${stem}"
+}
+
+group_name() { basename "$1" "${2:-}" | tr -c 'A-Za-z0-9_.@+-' '-' | sed 's/^[.-]*//; s/-*$//' | cut -c1-64; }
+
+import_path() { # path
+    local p=$1 g f tmp
+    if [ -d "$p" ]; then
+        g="$(group_name "$p")"
+        for f in "$p"/*.conf; do [ -f "$f" ] && import_one "$f" "$g"; done
+    elif [[ "$p" == *.zip ]]; then
+        g="$(group_name "$p" .zip)"
+        tmp="$(mktemp -d)"
+        # Only .conf members, flattened, so a crafted path in the zip goes nowhere.
+        if bsdtar -xf "$p" -C "$tmp" -s ',.*/,,' '*.conf' 2>/dev/null; then
+            for f in "$tmp"/*.conf; do [ -f "$f" ] && import_one "$f" "$g"; done
+        else
+            echo "could not read $p"
+        fi
+        rm -rf "$tmp"
+    elif [ -f "$p" ]; then
+        import_one "$p" files
+    else
+        echo "not found: $p"
+    fi
+}
+
+case "${1:-}" in
+    describe)
+        jq -cn '{contract: 1, name: "WireGuard config files", order: 20, exit: "wireguard", fastest: false,
+                 import: {label: "Add WireGuard configs"}, options: []}' ;;
+    status)
+        n="$(configs | wc -l)"
+        if [ "$n" -gt 0 ]; then jq -cn --argjson n "$n" '{ok: true, ready: true, configs: $n}'
+        else fail no-configs "no WireGuard configs in $DIR yet" 0; fi ;;
+    locations)
+        configs | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t") | {g: .[0], id: .[1], name: .[2]})
+            | group_by(.g) | map({id: .[0].g, name: (if .[0].g == "files" then "Config files" else .[0].g end),
+                                 items: (map({id, name}) | sort_by(.name))})
+            | sort_by(if .id == "files" then "" else .name end) | {ok: true, groups: .}' ;;
+    select)
+        g="${2:-}" name="${3:-}"
+        valid_name "$g" && valid_name "$name" || fail usage "select GROUP NAME"
+        src="$(conf_path "$g" "$name")"; dest="${DISPVM_EXIT_DIR:-}"
+        [ -d "$dest" ] || fail usage "DISPVM_EXIT_DIR is not a directory"
+        [ -f "$src" ] && looks_like_wg "$src" || fail no-server "$src is missing or not a WireGuard config"
+        (umask 077; clean_conf "$src" > "$dest/wg.conf"); chmod 600 "$dest/wg.conf"
+        label="$(configs | awk -F'\t' -v g="$g" -v s="$name" '$1 == g && $2 == s { print $3 }')"
+        jq -cn --arg l "${label:-$name}" --arg s "$name" '{ok: true, label: $l, server: $s}' ;;
+    refresh) echo '{"ok":true,"changed":false}' ;;
+    import)
+        shift
+        umask 077; mkdir -p "$DIR"; chmod 700 "$DIR"
+        if [ $# -gt 0 ]; then
+            for p in "$@"; do import_path "$p"; done
+            exit 0
+        fi
+        echo "Add WireGuard configs for the Disposable VM."
+        echo "Type the path of a .conf file, a folder of them or a .zip and press Enter,"
+        echo "or paste a whole config (it is not shown) and press Ctrl-D on an empty line."
+        stty -echo 2>/dev/null || true
+        IFS= read -r first || { stty echo 2>/dev/null; exit 1; }
+        first="${first/#\~/$HOME}"
+        if [ -e "$first" ]; then stty echo 2>/dev/null || true; echo "$first"; import_path "$first"; exit 0; fi
+        tmp="$(mktemp "$DIR/.import.XXXX")"
+        printf '%s\n' "$first" > "$tmp"
+        cat >> "$tmp"
+        stty echo 2>/dev/null || true
+        echo
+        if ! looks_like_wg "$tmp"; then rm -f "$tmp"; echo "That does not look like a WireGuard config. Nothing was saved."; exit 1; fi
+        read -rp "A short name for it (letters, digits, . _ -): " name
+        valid_name "$name" || { rm -f "$tmp"; echo "Not a usable name. Nothing was saved."; exit 1; }
+        mv "$tmp" "$DIR/$name.conf"; chmod 600 "$DIR/$name.conf"
+        echo "Saved as $DIR/$name.conf (only you can read it). Pick it in the Disposable VM panel." ;;
+    *) fail usage "provider describe|status|locations|select GROUP NAME|refresh|import [PATH...]" 2 ;;
+esac

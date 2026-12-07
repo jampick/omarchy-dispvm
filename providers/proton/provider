@@ -1,24 +1,28 @@
 #!/usr/bin/python3 -I
-"""Proton VPN provider for the Disposable VM plugin.
+"""Proton VPN provider for the Disposable VM plugin (provider contract 1).
 
-    proton info                     what this provider is, as JSON
-    proton status                   signed in or not, as JSON
-    proton locations                countries and cities the account can use
-    proton select COUNTRY [CITY]    write a WireGuard config to $DISPVM_WG_OUT
-    proton refresh                  renew the certificate if it runs out soon
+    provider describe               what this provider is and its options
+    provider status                 ready or not, and why
+    provider locations              countries and cities the account can use
+    provider select COUNTRY [CITY]  write wg.conf into $DISPVM_EXIT_DIR
+    provider refresh                renew the certificate; new key if NetShield changed
+
+Option: DISPVM_OPT_NETSHIELD = 0 (off), 1 (malware), 2 (malware, ads and
+trackers; the default).
 
 It works only through Proton's own installed library (python-proton-vpn-api-core
-and python-proton-core) and the session the Proton VPN CLI already holds in the
-keyring. It never sees a password, and it does not touch the machine's own
-Proton connection, kill switch or NetworkManager.
+and python-proton-core, which come with proton-vpn-cli) and the session the
+Proton VPN CLI holds in the keyring. Whoever is signed in to that CLI is the
+account it uses. It never sees a password, and it does not touch the machine's
+own Proton connection, kill switch or NetworkManager.
 
 The VM's tunnel gets its own key: a fresh Ed25519 key pair, generated here,
-whose public half Proton signs with a certificate through the same library
-call the CLI uses for itself (VPNSessionFetcher.fetch_certificate). The
-WireGuard private key is derived from it by the library. So the VM tunnel and
-the machine tunnel never share a key, and both can use the same server at
-once. The key and its expiry live in ~/.config/dispvm/proton/credentials.json,
-mode 600. Nothing secret is ever printed.
+whose public half Proton signs with a certificate through the same library call
+the CLI uses for itself (VPNSessionFetcher.fetch_certificate), with the
+NetShield level as a certificate feature. The WireGuard private key is derived
+from it by the library, so the VM tunnel and the machine tunnel never share a
+key. The key, its expiry and its NetShield level live in
+$DISPVM_CONFIG_DIR/proton/credentials.json, mode 600. Nothing secret is printed.
 """
 import asyncio
 import json
@@ -27,16 +31,36 @@ import re
 import sys
 import time
 
-CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "dispvm")
+CONF_DIR = os.environ.get("DISPVM_CONFIG_DIR") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "dispvm")
 CRED_FILE = os.path.join(CONF_DIR, "proton", "credentials.json")
 # Renew when less than this is left. Proton's certificates last 7 days.
 RENEW_BEFORE_S = 24 * 3600
-# Proton's servers answer WireGuard on 51820 unless the client config says otherwise.
 DEFAULT_WG_PORT = 51820
 IPV4 = re.compile(r"^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$")
 WG_KEY = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
 # Shown in the panel, so bounded and plain.
 NAME = re.compile(r"^[^\x00-\x1f<>]{1,64}$")
+
+DESCRIBE = {
+    "contract": 1,
+    "name": "Proton VPN",
+    "order": 10,
+    "exit": "wireguard",
+    "fastest": True,
+    "options": [{
+        "key": "netshield",
+        "label": "NetShield",
+        "help": "Proton's DNS filter inside the tunnel.",
+        "type": "choice",
+        "default": "2",
+        "choices": [
+            {"value": "0", "label": "Off"},
+            {"value": "1", "label": "Malware"},
+            {"value": "2", "label": "Malware, ads, trackers"},
+        ],
+    }],
+}
 
 
 def out(obj, code=0):
@@ -46,25 +70,29 @@ def out(obj, code=0):
 
 def fail(reason, message, code=1):
     # reason is a fixed code the panel translates; message is English, for logs.
-    out({"ok": False, "reason": reason, "message": message[:300]}, code)
+    out({"ok": False, "ready": False, "reason": reason, "message": message[:200]}, code)
 
 
-def load_library():
+def netshield():
+    v = os.environ.get("DISPVM_OPT_NETSHIELD", "2")
+    return int(v) if v in ("0", "1", "2") else 2
+
+
+def session(code=1):
     try:
         from proton.vpn.core.session_holder import SessionHolder, ClientTypeMetadata
     except ImportError:
-        fail("no-library", "python-proton-vpn-api-core is not installed (it comes with proton-vpn-cli)")
-    return SessionHolder, ClientTypeMetadata
-
-
-def session():
-    SessionHolder, ClientTypeMetadata = load_library()
-    # The session in the keyring belongs to the CLI, so the requests made with
-    # it say they come from the CLI's client type, the same as the CLI's own.
+        fail("no-library", "Proton's Python library is not installed (it comes with proton-vpn-cli)", code)
+    # The session in the keyring belongs to the CLI, so requests made with it
+    # say they come from the CLI's client type, the same as the CLI's own.
     holder = SessionHolder(client_type_metadata=ClientTypeMetadata(type="cli"))
-    s = holder.session
-    if not s.logged_in or s.vpn_account is None:
-        fail("signed-out", "the Proton VPN CLI is not signed in (run: protonvpn signin)")
+    try:
+        s = holder.session
+        ok = s.logged_in and s.vpn_account is not None
+    except Exception as e:
+        fail("signed-out", f"no Proton VPN session in the keyring ({type(e).__name__})", code)
+    if not ok:
+        fail("signed-out", "the Proton VPN CLI is not signed in (run: protonvpn signin)", code)
     return s
 
 
@@ -129,37 +157,53 @@ def write_creds(data):
     os.replace(tmp, CRED_FILE)
 
 
-async def credentials(s, force=False):
-    """Return (VPNSecrets, renewed). Renews the certificate when it runs out soon."""
+async def credentials(s):
+    """Return (VPNSecrets, new_key). Renews the certificate when it runs out
+    soon. A different NetShield level gets a new key pair as well as a new
+    certificate, so no server keeps applying the old level to a known key."""
     from proton.vpn.session.credentials import VPNSecrets, VPNPubkeyCredentials
     from proton.vpn.session.fetcher import VPNSessionFetcher
+    from proton.vpn.core.settings.features import Features
+    level = netshield()
     data = read_creds()
-    secrets = VPNSecrets(ed25519_privatekey=data["ed25519_privatekey"]) if data else VPNSecrets()
-    if data and not force and data["expires"] - time.time() > RENEW_BEFORE_S:
-        return secrets, False
+    same_level = bool(data) and data.get("netshield") == level
+    if data and same_level and data["expires"] - time.time() > RENEW_BEFORE_S:
+        return VPNSecrets(ed25519_privatekey=data["ed25519_privatekey"]), False
+    secrets = VPNSecrets(ed25519_privatekey=data["ed25519_privatekey"]) if same_level else VPNSecrets()
     try:
-        cert = await VPNSessionFetcher(s).fetch_certificate(client_public_key=secrets.ed25519_pk_pem)
+        cert = await VPNSessionFetcher(s).fetch_certificate(
+            client_public_key=secrets.ed25519_pk_pem, features=Features.from_dict({"netshield": level}))
         # Refuses a certificate that was not issued for this key.
         VPNPubkeyCredentials(cert, secrets, strict=True)
     except Exception as e:
-        if data and data["expires"] - time.time() > 300:
+        if same_level and data["expires"] - time.time() > 300:
             return secrets, False  # offline, but the old certificate still works
         fail("certificate", f"could not get a VPN certificate from Proton ({type(e).__name__})")
-    write_creds({"ed25519_privatekey": secrets.ed25519_privatekey, "expires": int(cert.ExpirationTime)})
-    return secrets, True
+    write_creds({"ed25519_privatekey": secrets.ed25519_privatekey, "expires": int(cert.ExpirationTime),
+                 "netshield": level})
+    return secrets, not same_level
+
+
+def write_private(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def exit_dir():
+    d = os.environ.get("DISPVM_EXIT_DIR", "")
+    if not d or not os.path.isdir(d):
+        fail("usage", "DISPVM_EXIT_DIR is not a directory")
+    return d
 
 
 # --- commands ----------------------------------------------------------------
 
-def cmd_info():
-    out({"id": "proton", "name": "Proton VPN", "locations": True})
-
-
 def cmd_status():
-    s = session()
+    s = session(code=0)
     acct = s.vpn_account
     creds = read_creds()
-    out({"ok": True, "ready": True, "tier": acct.max_tier, "plan": acct.plan_title or "",
+    out({"ok": True, "ready": True, "tier": acct.max_tier,
          "certificateExpires": int(creds["expires"]) if creds else 0})
 
 
@@ -190,10 +234,24 @@ async def cmd_locations():
     out({"ok": True, "groups": groups})
 
 
+def wg_conf(private_key, peer_key, endpoint):
+    # Proton gives every WireGuard client the same inside address and resolver;
+    # the library's own NetworkManager backend uses these two values too. The
+    # resolver at 10.2.0.1 is where NetShield filters.
+    return ("[Interface]\n"
+            f"PrivateKey = {private_key}\n"
+            "Address = 10.2.0.2/32\n"
+            "DNS = 10.2.0.1\n"
+            "\n"
+            "[Peer]\n"
+            f"PublicKey = {peer_key}\n"
+            "AllowedIPs = 0.0.0.0/0\n"
+            f"Endpoint = {endpoint}\n"
+            "PersistentKeepalive = 25\n")
+
+
 async def cmd_select(country, city):
-    dest = os.environ.get("DISPVM_WG_OUT", "")
-    if not dest:
-        fail("usage", "DISPVM_WG_OUT is not set")
+    dest = exit_dir()
     country = country.upper()
     if not re.match(r"^[A-Z]{2}$", country):
         fail("usage", "country must be a two-letter code")
@@ -205,7 +263,7 @@ async def cmd_select(country, city):
         pool = [x for x in pool if (x.city or "").lower() == city.lower()]
     pool = [x for x in pool if any(p.enabled for p in x.physical_servers)]
     if not pool:
-        fail("no-server", f"no server your plan can use in {city + ', ' if city else ''}{country}")
+        fail("no-server", f"no server this plan can use in {city + ', ' if city else ''}{country}")
     best = min(pool, key=lambda x: x.score)
     phys = best.get_random_physical_server()
     if not IPV4.match(phys.entry_ip or "") or not WG_KEY.match(phys.x25519_pk or ""):
@@ -218,38 +276,34 @@ async def cmd_select(country, city):
     except Exception:
         pass
     secrets, _ = await credentials(s)
-    # Proton gives every WireGuard client the same inside address and resolver;
-    # the library's own NetworkManager backend uses these two values too.
-    conf = (
-        "[Interface]\n"
-        f"PrivateKey = {secrets.wireguard_privatekey}\n"
-        "Address = 10.2.0.2/32\n"
-        "DNS = 10.2.0.1\n"
-        "\n"
-        "[Peer]\n"
-        f"PublicKey = {phys.x25519_pk}\n"
-        "AllowedIPs = 0.0.0.0/0\n"
-        f"Endpoint = {phys.entry_ip}:{port}\n"
-        "PersistentKeepalive = 25\n"
-    )
-    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(conf)
+    write_private(os.path.join(dest, "wg.conf"), wg_conf(secrets.wireguard_privatekey, phys.x25519_pk, f"{phys.entry_ip}:{port}"))
     name = country_name(country, best.exit_country_name)
     label = f"{best.city}, {name}" if best.city else name
     out({"ok": True, "label": label, "server": best.name, "load": best.load})
 
 
 async def cmd_refresh():
+    d = exit_dir()
     s = session()
-    _, renewed = await credentials(s)
-    out({"ok": True, "renewed": renewed})
+    secrets, new_key = await credentials(s)
+    if not new_key:
+        out({"ok": True, "changed": False})
+    # Same server, new key: rewrite only the PrivateKey line.
+    path = os.path.join(d, "wg.conf")
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        fail("usage", "no wg.conf to refresh; pick the location again")
+    lines = [f"PrivateKey = {secrets.wireguard_privatekey}" if re.match(r"^\s*PrivateKey\s*=", l) else l for l in lines]
+    write_private(path, "\n".join(lines) + "\n")
+    out({"ok": True, "changed": True})
 
 
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
-    if cmd == "info":
-        cmd_info()
+    if cmd == "describe":
+        out(DESCRIBE)
     elif cmd == "status":
         cmd_status()
     elif cmd == "locations":
@@ -259,7 +313,7 @@ def main(argv):
     elif cmd == "refresh":
         asyncio.run(cmd_refresh())
     else:
-        fail("usage", "proton info|status|locations|select COUNTRY [CITY]|refresh", 2)
+        fail("usage", "provider describe|status|locations|select COUNTRY [CITY]|refresh", 2)
 
 
 if __name__ == "__main__":
