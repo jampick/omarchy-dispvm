@@ -68,10 +68,14 @@ MAX_LOAD=90
 # Tests set this to tell their windows apart from real ones.
 TITLE_TAG="${DISPVM_TITLE_TAG:-}"
 
+# Set by a launch; never taken from the environment, since die() writes there.
+DIR="" ID="" DIE_MSG=""
+
 # A launch keeps the first reason it failed for, for the notification; a die
 # in a subshell is often followed by a vaguer one in its caller.
 die() {
     echo "dispvm: $*" >&2
+    [ -n "$DIE_MSG" ] || DIE_MSG="$*"
     [ -n "${DIR:-}" ] && [ -d "$DIR" ] && [ ! -e "$DIR/error" ] && printf '%s\n' "$*" > "$DIR/error" 2>/dev/null
     exit 1
 }
@@ -613,6 +617,7 @@ strip_block() { # option file
         inblock { if (index($0, e) == 1) { inblock = 0; after = 1 } ; next }
         { if (after && $0 != "") after = 0; lines[++n] = $0 }
         END {
+            if (inblock) exit 3
             if (after && n > 0 && lines[n] == "") n--
             for (i = 1; i <= n; i++) print lines[i]
         }' "$2"
@@ -626,7 +631,7 @@ has_block() { grep -q "^-- BEGIN $BLOCK_TAG $1 " "$2" 2>/dev/null; }
 by_hand() { # option file
     local n
     n="$(strip_block "$1" "$2" | sed -E 's/^[[:space:]]+//' | { grep -v '^--' || true; } | case "$1" in
-        keys) { grep -E '(o|hl)\.(re)?bind[[:space:]]*\(' || true; } | grep -c 'dispvm' ;;
+        keys) { grep -E '(o|hl)\.(re)?bind[[:space:]]*\([[:space:]]*"SUPER[[:space:]]*\+[[:space:]]*(CTRL[[:space:]]*\+[[:space:]]*)?SHIFT[[:space:]]*\+[[:space:]]*RETURN"' || true; } | grep -c 'dispvm' ;;
         borders) grep -cF 'jampick.dispvm/hypr/dispvm.lua' ;;
     esac || true)"
     [ "${n:-0}" -gt 0 ]
@@ -677,8 +682,15 @@ hypr_option() { # option on|off|status [--json]
         hypr_answer "$json" true hand false "$name already has lines for this, written by hand. They are left as they are."
         return
     fi
+    # Already off: nothing to write, whatever the file's last line looks like.
+    if [ "$act" = off ] && [ "$state" = off ]; then hypr_answer "$json" true off false "Already off."; return; fi
     local new; new="$(mktemp)"
-    strip_block "$opt" "$f" > "$new"
+    # A BEGIN line whose END is gone would take the rest of the file with it.
+    if ! strip_block "$opt" "$f" > "$new"; then
+        rm -f "$new"
+        hypr_answer "$json" false "$state" false "$name has the line \"-- BEGIN $BLOCK_TAG $opt\" but not the matching \"-- END $BLOCK_TAG $opt\", so the panel cannot tell where its lines end. Remove the block by hand, or put the END line back." broken-block
+        return
+    fi
     if [ "$act" = on ]; then
         local block; block="$(block_lines "$opt")" || { rm -f "$new"; hypr_answer "$json" false off false "The plugin's path has characters a Hyprland line cannot carry." bad-path; return; }
         [ -s "$new" ] && [ -n "$(tail -n1 "$new")" ] && echo >> "$new"
@@ -994,7 +1006,7 @@ stop_vm() {
     # One still starting has no VM to remove yet: its launcher stops, and
     # knows not to report it as a failure.
     if [ -d "$RUN_DIR/$id" ] && [ ! -e "$RUN_DIR/$id/shown" ] && launcher_alive "$id"; then
-        touch "$RUN_DIR/$id/stopped"
+        touch "$RUN_DIR/$id/stopped" 2>/dev/null || true
         kill -TERM "$(cat "$RUN_DIR/$id/pid")" 2>/dev/null || true
     fi
     # The launcher sees its VM go and takes the networks and exits down.
@@ -1131,8 +1143,23 @@ watch_window() { # title-prefix
     ping_shell
 }
 
+early_fail() { # rc
+    [ "$1" -ne 0 ] || return 0
+    notify-send -u critical -a "Disposable VM" "The disposable browser did not start" \
+        "${DIE_MSG:-something went wrong (exit $1)}. More in ${XDG_RUNTIME_DIR:-/tmp}/dispvm.log" 2>/dev/null || true
+}
+
 launch() {
     local engine vpn=false url=""
+    # Started from a key or the panel, nobody sees stderr: a failure becomes a
+    # notification, with the reason die() kept.
+    L_NOTIFY=false
+    if [ ! -t 1 ]; then
+        exec >>"${XDG_RUNTIME_DIR:-/tmp}/dispvm.log" 2>&1
+        L_NOTIFY=true
+        # Until cleanup takes over below.
+        trap 'early_fail $?' EXIT
+    fi
     engine="$(setting engine)"
     [ "$(setting vpn)" = true ] && vpn=true
     while [ $# -gt 0 ]; do case "$1" in
@@ -1150,13 +1177,6 @@ launch() {
     local net=open
     if [ "$engine" = tor ]; then net=tor; $vpn && net=tor-vpn; elif $vpn; then net=vpn; fi
 
-    # Started from a key or the panel, nobody sees stderr: a failure becomes a
-    # notification, with the reason die() kept.
-    L_NOTIFY=false
-    if [ ! -t 1 ]; then
-        exec >>"${XDG_RUNTIME_DIR:-/tmp}/dispvm.log" 2>&1
-        L_NOTIFY=true
-    fi
     echo "--- $(date -Iseconds) launch engine=$engine net=$net"
 
     # Globals, not locals: the EXIT trap that cleans up runs after launch returns.
@@ -1177,6 +1197,8 @@ launch() {
     L_ENGINE=$engine L_NET=$net L_NUM=$num L_PROV="" L_PROVNAME="" L_PLACE="" L_SINCE="$(date +%s)"
     cleanup() {
         local rc=$?
+        # A second dispvm stop must not cut the teardown short.
+        trap '' TERM INT HUP
         [ -n "${WATCH:-}" ] && kill "$WATCH" 2>/dev/null || true
         podman rm -f -t 2 "dispvm-vm-$ID" >/dev/null 2>&1 || true
         [ -n "${WP:-}" ] && kill "$WP" 2>/dev/null || true
@@ -1185,7 +1207,7 @@ launch() {
         # purpose, failed. Closing the window is not a failure.
         if [ "$rc" -ne 0 ] && $L_NOTIFY && [ ! -e "$DIR/shown" ] && [ ! -e "$DIR/stopped" ]; then
             local why; why="$(head -c 300 "$DIR/error" 2>/dev/null | tr -d '\000-\037' || true)"
-            [ -n "$why" ] || why="something went wrong (exit $rc)"
+            [ -n "$why" ] || why="${DIE_MSG:-something went wrong (exit $rc)}"
             echo "failed: $why"
             notify-send -u critical -a "Disposable VM" "The disposable browser did not start" \
                 "${why^}. More in $XDG_RUNTIME_DIR/dispvm.log" 2>/dev/null || true

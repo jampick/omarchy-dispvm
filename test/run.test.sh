@@ -21,6 +21,8 @@ theme="$HOME/.local/state/omarchy/current/theme"
 # never touch the real exits or VMs.
 export PATH="$tmp/bin:$PATH"; mkdir -p "$tmp/bin"
 printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/omarchy-shell"
+# A failed launch notifies; here that goes to a file, never to the desktop.
+printf '#!/bin/sh\necho "$*" >> "%s"\n' "$tmp/notify.log" > "$tmp/bin/notify-send"; chmod +x "$tmp/bin/notify-send"
 printf '#!/bin/sh\necho "$*" >> "%s"; exit 1\n' "$tmp/podman.log" > "$tmp/bin/podman"
 chmod +x "$tmp/bin/omarchy-shell" "$tmp/bin/podman"
 
@@ -77,6 +79,7 @@ eq 'light.mode means light' "$("$dispvm" theme | jq -r .scheme)" light
 
 # --- launcher input checks (fail before touching podman) ---
 "$dispvm" launch -e lynx </dev/null >/dev/null 2>&1; eq 'launch refuses a bad engine' "$?" 1
+eq 'and says so in a notification' "$(grep -c 'engine must be chromium, firefox or tor' "$tmp/notify.log")" 1
 "$dispvm" launch 'file:///etc/passwd' 2>/dev/null; eq 'launch refuses a non-web URL' "$?" 1
 "$dispvm" stop '../x' 2>/dev/null; eq 'stop refuses a bad id' "$?" 1
 
@@ -307,6 +310,22 @@ cp "$tmp/bindings.hand" "$hy/bindings.lua"
 sed -i 's/^o\./-- o./' "$hy/bindings.lua"
 eq 'commented-out lines do not count' "$("$dispvm" keys status)" off
 cp "$tmp/bindings.orig" "$hy/bindings.lua"
+
+# Someone else's bind that runs dispvm is not the Keys option set by hand.
+printf 'o.bind("SUPER + X", "Close all VMs", "dispvm stop all")\n' >> "$hy/bindings.lua"
+eq 'another dispvm bind is not "set by hand"' "$("$dispvm" keys status)" off
+cp "$tmp/bindings.orig" "$hy/bindings.lua"
+# A block whose END line is gone: refuse rather than drop the rest of the file.
+"$dispvm" keys on >/dev/null; sed -i '/^-- END jampick.dispvm keys/d' "$hy/bindings.lua"; printf -- '-- mine, after\n' >> "$hy/bindings.lua"
+cp "$hy/bindings.lua" "$tmp/bindings.broken"
+out="$("$dispvm" keys off --json)"; rc=$?
+eq 'a block without its END is refused' "$rc/$(jq -r .reason <<< "$out")" 1/broken-block
+eq 'and the file is left as it was' "$(cmp -s "$hy/bindings.lua" "$tmp/bindings.broken" && echo same)" same
+cp "$tmp/bindings.orig" "$hy/bindings.lua"
+# Off when off, on a file with no newline at the end: nothing written.
+printf -- '-- no newline' > "$hy/hyprland.lua"; n="$(baks hyprland.lua)"
+eq 'off when off writes nothing' "$("$dispvm" borders off --json | jq -c '{ok, changed}')/$(baks hyprland.lua)" "{\"ok\":true,\"changed\":false}/$n"
+cp "$tmp/hyprland.orig" "$hy/hyprland.lua"
 
 # Hyprland reports an error after the change: the backup goes back.
 sed -i '1i -- BREAKME' "$hy/bindings.lua"; cp "$hy/bindings.lua" "$tmp/bindings.break"; : > "$tmp/hyprctl.log"

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "jampick.dispvm",
   "name": "Disposable VM",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "jampick",
   "license": "MIT",
   "description": "A browser in a throwaway micro VM, from a key or the bar, with a VPN tunnel or Tor of its own per window. A much lighter take on the disposable VMs of Qubes OS, whose idea this is.",
