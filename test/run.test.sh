@@ -576,8 +576,8 @@ rm -f "$lt"/page.*
 lrun launch "file://localhost$pg/site%20dir/my%20page.html#frag" </dev/null >/dev/null 2>&1
 eq 'file://localhost, a fragment dropped' "$(cat "$lt/page.url" 2>/dev/null)" 'file:///page/my%20page.html'
 # Over the cap: the page goes in, the big file does not, and that is said.
-rm -f "$lt"/page.*; mkdir -p "$pg/big"; head -c 2000 /dev/zero > "$pg/big/large.bin"; printf 'x' > "$pg/big/small.png"
-printf '<img src="large.bin"><img src="small.png">' > "$pg/big/index.htm"
+rm -f "$lt"/page.*; mkdir -p "$pg/big"; head -c 2000 /dev/zero > "$pg/big/large.png"; printf 'x' > "$pg/big/small.png"
+printf '<img src="large.png"><img src="small.png">' > "$pg/big/index.htm"
 DISPVM_PAGE_MAX_BYTES=1000 lrun launch "$pg/big/index.htm" </dev/null >/dev/null 2>&1
 eq 'over the size cap: left out' "$(cut -d' ' -f3 "$lt/page.files" | tr '\n' ,)" 'index.htm,small.png,'
 eq 'and the notification says so' "$(grep -c 'Part of the page was left out' "$lt/notify.log")" 1
@@ -590,6 +590,20 @@ eq 'each with a notification saying why' "$(grep -c 'no file\|is not a file' "$l
 eq 'and no copy left behind' "$(ls "$XDG_RUNTIME_DIR/dispvm" | grep -c '^[0-9a-f]\{8\}$')" 0
 DISPVM_PAGE_MAX_BYTES=10 lrun launch "$pg/big/index.htm" </dev/null >/dev/null 2>&1
 eq 'a page over the cap by itself is refused' "$?/$(grep -c 'bigger than' "$lt/notify.log")" 1/1
+# Only web file types go in, whatever the page names.
+rm -f "$lt"/page.*; mkdir -p "$pg/dl"
+for f in tax-return.pdf accounts.csv notes.txt data.json README Photo.JPG app.MJS a.webp; do echo x > "$pg/dl/$f"; done
+printf '<img src="tax-return.pdf"><a href="accounts.csv">x</a><img src="README"><img src="notes.txt">\n<script src="data.json"></script><img src="Photo.JPG"><script src="app.MJS"></script><img src="a.webp">' > "$pg/dl/x.HTML"
+: > "$XDG_RUNTIME_DIR/dispvm.log"
+lrun launch "$pg/dl/x.HTML" </dev/null >/dev/null 2>&1
+eq 'web types copied, any case; pdf, csv, txt, json and no extension not' "$(cut -d' ' -f3 "$lt/page.files" | tr '\n' ,)" 'Photo.JPG,a.webp,app.MJS,x.HTML,'
+eq 'each skip logged as not a web file type' "$(grep -c 'not a web file type' "$XDG_RUNTIME_DIR/dispvm.log")" 5
+rm -f "$lt"/page.*
+for f in "$pg/dl/tax-return.pdf" "$pg/dl/README"; do
+    lrun launch "$f" </dev/null >/dev/null 2>&1; rc=$?
+    eq "not a web page, refused: ${f##*/}" "$rc/$([ -e "$lt/page.url" ] && echo started || echo no-vm)" '1/no-vm'
+done
+eq 'saying it must be a web page' "$(grep -c 'only web pages' "$lt/notify.log")" 2
 rm -f "$lt/vm-secs"
 
 # --- setup: installs only what is missing, through sudo, in a terminal ---

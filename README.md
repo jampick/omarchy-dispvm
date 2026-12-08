@@ -404,7 +404,11 @@ These are options in the panel, under "Desktop", and all start off:
   files, so it gets a read-only copy at `/page`: the file, plus whatever it
   loads by a relative `src`, `href` or `url(...)` from inside its own folder.
   Nothing else in that folder goes in, so opening `~/Downloads/x.html` doesn't
-  hand the VM the rest of `~/Downloads`. Symlinks aren't followed, `../` links
+  hand the VM the rest of `~/Downloads`. Only web file types are copied, even
+  when the page names something else: HTML, CSS, JavaScript, images, fonts,
+  audio and video. A page that says `<img src="tax-return.pdf">` gets a broken
+  image, and the PDF stays on the host. The file you open has to be `.html`,
+  `.htm`, `.xhtml` or `.svg`. Symlinks aren't followed, `../` links
   out of the folder stay broken, and the copy stops at 64 MB or 256 files (the
   log at `$XDG_RUNTIME_DIR/dispvm.log` lists what was left out). It goes away
   with the window. `dispvm launch PATH` does the same from a terminal.
