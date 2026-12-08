@@ -156,15 +156,67 @@ eq 'option saved per provider' "$("$dispvm" settings | jq -c .providerOptions)" 
 # --- OpenVPN file provider ---
 printf 'client\ndev tun\nproto udp\nremote vpn.example.org 1194\nauth-user-pass\n<ca>\nx\n</ca>\n' > "$tmp/in/a.ovpn"
 printf 'client\nremote vpn.example.org 1194\nca ca.crt\n' > "$tmp/in/b.ovpn"
-"$ovpn" import "$tmp/in/a.ovpn" "$tmp/in/b.ovpn" >/dev/null
-eq 'two ovpn locations' "$("$ovpn" locations | jq -c '[.groups[0].items[].id]')" '["a","b"]'
-eq 'file references refused' "$(DISPVM_EXIT_DIR="$tmp/ex" "$ovpn" select files b | jq -r .reason)" not-inline
+out="$("$ovpn" import "$tmp/in/a.ovpn" "$tmp/in/b.ovpn")"
+eq 'a certificate in a separate file is refused when added' "$(echo "$out" | grep -c '^skipped b.ovpn: line 3: ca points at a file (ca.crt)')" 1
+eq 'one ovpn location' "$("$ovpn" locations | jq -c '[.groups[0].items[].id]')" '["a"]'
+# Put there by hand, it is listed, and refused when picked.
+cp "$tmp/in/b.ovpn" "$XDG_CONFIG_HOME/dispvm/openvpn/b.ovpn"
+eq 'file references refused when picked' "$(DISPVM_EXIT_DIR="$tmp/ex" "$ovpn" select files b | jq -r .reason)" not-inline
+eq 'and no profile is left for the exit' "$(ls -A "$tmp/ex" | grep -c 'ovpn\|why')" 0
+rm "$XDG_CONFIG_HOME/dispvm/openvpn/b.ovpn"
 eq 'auth-user-pass without auth.txt refused' "$(DISPVM_EXIT_DIR="$tmp/ex" "$ovpn" select files a | jq -r .reason)" no-auth
 printf 'someone\nsecret-pass\n' > "$XDG_CONFIG_HOME/dispvm/openvpn/auth.txt"; chmod 600 "$XDG_CONFIG_HOME/dispvm/openvpn/auth.txt"
 out="$(DISPVM_EXIT_DIR="$tmp/ex" "$ovpn" select files a)"
 eq 'select with auth' "$(echo "$out" | jq -r .ok)" true
 eq 'the password is never printed' "$(echo "$out" | grep -c secret-pass)" 0
 eq 'auth.txt copied mode 600' "$(stat -c %a "$tmp/ex/auth.txt")" 600
+eq 'the exit gets the checked profile, without what the exit sets itself' "$(tr '\n' '|' < "$tmp/ex/client.ovpn")" 'client|proto udp|remote vpn.example.org 1194|<ca>|x|</ca>|'
+
+# --- OpenVPN profiles: an allowlist, checked when added, picked and started ---
+# Profiles shaped like the ones Proton, NordVPN, PIA, Mullvad and an OpenVPN
+# Access Server hand out (fake keys), plus some that try to run things.
+chk() { awk -f "$here/image/openvpn/ovpn-check.awk" "$1" 2>&1 >/dev/null; }
+for f in "$here"/test/fixtures/ovpn/*.ovpn; do
+    eq "sample profile passes: $(basename "$f")" "$(chk "$f")" ''
+done
+eq 'quotes and escapes come out re-quoted' "$(printf 'verify-x509-name "C=US, O=a\\"b" subject\n' > "$tmp/in/q.ovpn"; awk -f "$here/image/openvpn/ovpn-check.awk" "$tmp/in/q.ovpn")" 'verify-x509-name "C=US, O=a\"b" subject'
+bad() { # name expected-reason-substring lines...
+    local n=$1 want=$2; shift 2
+    { printf 'client\nremote vpn.example.org 1194\n'; printf '%s\n' "$@"; printf '<ca>\nx\n</ca>\n'; } > "$tmp/in/bad.ovpn"
+    got="$(chk "$tmp/in/bad.ovpn")"
+    eq "refused: $n" "$(printf '%s' "$got" | grep -cF -- "$want")" 1
+}
+bad 'up' $'not-allowed\tline 3: up is not accepted' 'up /bin/sh'
+bad 'script-security 3' 'line 3: script-security is not accepted' 'script-security 3'
+bad 'plugin' 'line 3: plugin is not accepted' 'plugin /usr/lib/openvpn/plugins/x.so'
+bad 'management' 'line 3: management is not accepted' 'management 0.0.0.0 7505'
+bad 'auth-user-pass /etc/shadow' 'auth-user-pass names a file (/etc/shadow)' 'auth-user-pass /etc/shadow'
+bad 'config other.ovpn' 'line 3: config is not accepted' 'config other.ovpn'
+bad 'cd' 'line 3: cd is not accepted' 'cd /etc'
+bad 'up after leading spaces and tabs' 'line 3: up is not accepted' $' \t  up /bin/sh'
+bad 'a quoted up' 'line 3: up is not accepted' '"up" /bin/sh'
+bad 'an unknown directive' 'line 3: frobnicate is not on the list' 'frobnicate yes'
+bad '--up' 'line 3: --up is not on the list' '--up /bin/sh'
+bad 'a tap device' 'only tun devices' 'dev tap0'
+bad 'a block that is not a certificate' 'the <connection> block is not accepted' '<connection>' 'remote x' '</connection>'
+bad 'a block closed early to hide a line' 'unexpected </ca>x inside <ca>' '<ca>' '</ca>x' 'up /bin/sh' '</ca>'
+bad 'a static challenge' 'static-challenge asks for a one-time code' 'static-challenge "Code" 1'
+eq "Proton's DNS hook is dropped, not run" "$(awk -f "$here/image/openvpn/ovpn-check.awk" "$here/test/fixtures/ovpn/proton.ovpn" | grep -cE '^(script-security|up|down|setenv|dev|auth-user-pass|resolv-retry)( |$)')" 0
+bad 'up with another script' 'line 3: up is not accepted' 'up /etc/openvpn/update-resolv-conf.sh'
+bad 'down with another script' 'line 3: down is not accepted' 'down /tmp/x'
+bad 'a remote with a shell in it' 'a remote line this plugin cannot read' 'remote $(id) 1194'
+printf 'client\nremote x 1194\n<ca>\nx\n' > "$tmp/in/bad.ovpn"
+eq 'refused: a block left open' "$(chk "$tmp/in/bad.ovpn" | grep -c 'the <ca> block is not closed')" 1
+eq 'a refused profile prints nothing on stdout' "$(awk -f "$here/image/openvpn/ovpn-check.awk" "$tmp/in/bad.ovpn" 2>/dev/null | wc -c)" 0
+printf 'client\nremote vpn.example.org 1194\nscript-security 2\nup /tmp/x.sh\n<ca>\nx\n</ca>\n' > "$tmp/in/up.ovpn"
+eq 'import names the directive' "$("$ovpn" import "$tmp/in/up.ovpn")" 'skipped up.ovpn: line 4: up is not accepted in a profile. The plugin sets what the exit runs, where it logs and which files it reads; delete that line'
+eq 'and does not keep it' "$([ -e "$XDG_CONFIG_HOME/dispvm/openvpn/up.ovpn" ] && echo kept || echo gone)" gone
+cp "$tmp/in/up.ovpn" "$XDG_CONFIG_HOME/dispvm/openvpn/up.ovpn"
+mkdir -p "$tmp/ex2"
+out="$(DISPVM_EXIT_DIR="$tmp/ex2" "$ovpn" select files up)"
+eq 'picked anyway (put there by hand): refused, naming it' "$(echo "$out" | jq -r '[.reason, (.message | test("up.ovpn: line 4: up is not accepted"))] | join(" ")')" 'not-allowed true'
+eq 'and no profile is left for the exit' "$(ls -A "$tmp/ex2" | wc -l)" 0
+rm "$XDG_CONFIG_HOME/dispvm/openvpn/up.ovpn"
 
 # --- bring your own VPN: dispvm vpn add ---
 # A config dir of its own, so what the provider tests above added is not in
@@ -212,6 +264,9 @@ eq 'auth-user-pass and no auth.txt: ask' "$(add --json "$tmp/add/corp" | jq -c '
 printf 'someone\nsecret-pass\n' > "$byo/dispvm/openvpn/corp/auth.txt"
 eq 'with an auth.txt: do not ask' "$(add --json "$tmp/add/corp" | jq .needsAuth)" false
 eq 'no auth-user-pass: do not ask' "$(add --json "$tmp/add/office.conf" | jq .needsAuth)" false
+printf 'client\nremote 192.0.2.6 1194\nplugin /tmp/x.so\n<ca>\nx\n</ca>\n' > "$tmp/add/evil.ovpn"
+out="$(add --json "$tmp/add/evil.ovpn")"; rc=$?
+eq 'vpn add refuses a profile with a directive off the list, and says which' "$rc/$(echo "$out" | jq -r '.reason, (.notes[] | test("evil.ovpn: line 3: plugin is not accepted"))' | tr '\n' ' ')" '1/nothing-added true '
 out="$(script -qec "env XDG_CONFIG_HOME='$byo' bash '$dispvm' vpn add '$tmp/add/both.zip'" /dev/null < /dev/null | tr -d '\r')"
 eq 'a terminal is not asked for a password WireGuard does not need' "$(echo "$out" | grep -c 'username')" 0
 rm -f "$byo/dispvm/openvpn/corp/auth.txt"

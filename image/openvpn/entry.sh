@@ -2,9 +2,17 @@
 # OpenVPN exit. The provider puts client.ovpn (and maybe auth.txt) in
 # /etc/dispvm, read-only.
 set -euo pipefail
-src=/etc/dispvm/client.ovpn
 conf=/run/dispvm/client.ovpn
+src=/run/dispvm/checked.ovpn
 mkdir -p /run/dispvm
+
+# The provider checked the profile, but this side checks it again rather than
+# trust that: only the allowlisted client options go on, re-quoted from what
+# was parsed. Anything else and the exit does not start.
+if ! awk -f /opt/dispvm/ovpn-check.awk /etc/dispvm/client.ovpn > "$src" 2> /run/dispvm/why; then
+    echo "entry: client.ovpn refused: $(cut -f2- /run/dispvm/why | head -1)" >&2
+    exit 1
+fi
 
 # Find the servers while the normal resolver still works, then pin them as
 # addresses: once the kill switch is up, nothing but the tunnel and these
@@ -41,8 +49,9 @@ $allow  }
 }
 NFT
 
-# The config without its own remotes and without anything that runs commands.
-grep -Ev '^[[:space:]]*(remote|remote-random-hostname|resolv-retry|up|down|route-up|route-pre-down|ipchange|script-security|plugin|auth-user-pass|auth-user-pass-verify|tls-verify|client-connect|client-disconnect|learn-address|management|daemon|log|log-append|cd|chroot|user|group|writepid|status|dev|dev-type)([[:space:]]|$)' "$src" > "$conf"
+# The checked config without its own remotes (pinned above), then the
+# process controls, which only ever come from here.
+awk '$1 != "remote"' "$src" > "$conf"
 printf '%s' "$remotes" >> "$conf"
 {
     echo "dev tun0"

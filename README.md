@@ -341,8 +341,33 @@ and none are saved. `dispvm vpn import --auth [FOLDER]` does it again later.
 The OpenVPN exit needs no root. It runs in its own container with a tun device
 and `NET_ADMIN` that only apply to that container's network namespace. Before
 openvpn starts, an nftables rule there drops everything going out except the
-tunnel and the VPN server's own address and port. Lines in the config that
-would run commands (`up`, `script-security`, `plugin` and so on) are removed.
+tunnel and the VPN server's own address and port.
+
+Profiles are checked against an allowlist of client options
+(`image/openvpn/ovpn-check.awk`): the server and protocol, ciphers and TLS
+settings, certificate checks, timers, MTU and buffer sizes, compression, and
+the inline `<ca>`, `<cert>`, `<key>`, `<tls-auth>`, `<tls-crypt>`,
+`<tls-crypt-v2>`, `<extra-certs>` and `<crl-verify>` blocks. A few lines the
+exit sets itself are accepted and dropped (`dev tun`, `verb`, `resolv-retry`,
+`auth-user-pass` with no file name, `setenv`, `block-outside-dns`). Anything
+else refuses the profile, naming the line, when you add it: `up`,
+`script-security`, `plugin`, `management`, `log`, `user`, `config`, `cd`,
+`auth-user-pass` with a path, and any option the list doesn't know. The check
+runs again when you pick a profile, and once more inside the exit container
+before openvpn starts, and what openvpn reads is rebuilt from what was
+checked. Scripts, logging, the tun device and the path to `auth.txt` only ever
+come from the exit itself. One exception, because Proton's downloads carry
+it: `script-security 2` with `up` and `down /etc/openvpn/update-resolv-conf` is
+dropped rather than refused, since the exit sets DNS on its own. Any other
+`script-security` level, or `up` or `down` pointing anywhere else, still
+refuses the profile.
+
+I checked the list against profiles from Proton (a download and its Linux
+app's template), PIA, NordVPN (both the old and the 2.6 files), Surfshark,
+Windscribe, ExpressVPN and two OpenVPN Access Server profiles, with fake keys,
+in `test/fixtures/ovpn/`. All of them pass, and OpenVPN 2.7 reads what comes
+out. Mullvad stopped offering OpenVPN in January 2026; its old files kept the
+CA in a separate file, which was never supported here.
 I tested it against an OpenVPN server in a local container: pages load through
 the tunnel, and once the server is stopped nothing leaves, not even by asking
 for the container's own network interface. Data channel offload is turned off,

@@ -17,18 +17,23 @@
 #
 # A config that asks for auth-user-pass uses auth.txt from its folder, or from
 # openvpn/ itself. Certificates and keys must be inline (<ca>...</ca>), which is
-# how providers ship them. The exit container strips anything from the config
-# that would run a command, and adds its own kill switch (see image/openvpn).
+# how providers ship them. Profiles are checked against a list of client
+# options (image/openvpn/ovpn-check.awk) when they are added, again when one is
+# picked, and once more inside the exit container, which adds its own kill
+# switch (see image/openvpn). A profile with anything else in it is refused.
 set -euo pipefail
 CONF="${DISPVM_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/dispvm}"
 DIR="$CONF/openvpn"
 IMAGE=localhost/dispvm-openvpn:latest
+CHECK="$(dirname "$(readlink -f "$0")")/../../image/openvpn/ovpn-check.awk"
 
 fail() { jq -cn --arg r "$1" --arg m "$2" '{ok: false, ready: false, reason: $r, message: $m}'; exit "${3:-1}"; }
 valid_name() { [[ "$1" =~ ^[A-Za-z0-9_.@+-]{1,64}$ && "$1" != .* ]]; }
 looks_like_ovpn() { grep -Eq '^[[:space:]]*remote[[:space:]]+[^[:space:]]+' "$1" && grep -Eq '^[[:space:]]*(client|tls-client|pull)([[:space:]]|$)|<ca>' "$1"; }
-# A file reference where the provider should have put the PEM inline.
-not_inline() { grep -Eq '^[[:space:]]*(ca|cert|key|tls-auth|tls-crypt|tls-crypt-v2|pkcs12|secret)[[:space:]]+[^[:space:]]' "$1"; }
+# Checks a profile against the allowlist. Prints the checked profile, or
+# fails with "REASON<TAB>why" on stderr.
+check() { [ -r "$CHECK" ] || { printf 'error\tthe profile checker %s is missing\n' "$CHECK" >&2; return 1; }; awk -f "$CHECK" "$1"; }
+check_why() { check "$1" 2>&1 >/dev/null | head -1 | cut -f2- | tr -d '\000-\037' | cut -c1-200; }
 configs() {
     [ -d "$DIR" ] || return 0
     local f g stem name
@@ -54,10 +59,10 @@ import_one() { # file group
     looks_like_ovpn "$f" || { echo "skipped $(basename "$f"): not an OpenVPN client config"; return 0; }
     stem="$(basename "$f" .ovpn | tr -c 'A-Za-z0-9_.@+-' '-' | sed 's/^[.-]*//; s/-*$//' | cut -c1-64)"
     valid_name "$stem" && valid_name "$g" || { echo "skipped $(basename "$f"): no usable name"; return 0; }
+    check "$f" >/dev/null 2>&1 || { echo "skipped $(basename "$f"): $(check_why "$f")"; return 0; }
     dest="$(conf_path "$g" "$stem")"; mkdir -p "$(dirname "$dest")"; chmod 700 "$(dirname "$dest")"
     (umask 077; cp "$f" "$dest"); chmod 600 "$dest"
-    not_inline "$dest" && echo "added ${g}/${stem}, but it points at certificate files instead of carrying them inline, so it will not work" ||
-        echo "added ${g}/${stem}"
+    echo "added ${g}/${stem}"
 }
 import_path() {
     local p=$1 g f tmp
@@ -100,8 +105,12 @@ case "${1:-}" in
         src="$(conf_path "$g" "$name")"; dest="${DISPVM_EXIT_DIR:-}"
         [ -d "$dest" ] || fail usage "DISPVM_EXIT_DIR is not a directory"
         [ -f "$src" ] && looks_like_ovpn "$src" || fail no-server "$src is missing or not an OpenVPN client config"
-        not_inline "$src" && fail not-inline "$src points at certificate files; use a config with them inline"
-        (umask 077; tr -d '\r' < "$src" > "$dest/client.ovpn")
+        if ! (umask 077; check "$src" > "$dest/client.ovpn" 2> "$dest/.why"); then
+            why="$(head -1 "$dest/.why" | tr -d '\000-\010\012-\037')"; rm -f "$dest/client.ovpn" "$dest/.why"
+            r="${why%%$'\t'*}"; [[ "$r" =~ ^(not-inline|not-allowed)$ ]] || r=error
+            fail "$r" "$(basename "$src"): ${why#*$'\t'}"
+        fi
+        rm -f "$dest/.why"
         if grep -Eq '^[[:space:]]*auth-user-pass([[:space:]]|$)' "$src"; then
             a="$(auth_for "$g")" || fail no-auth "this config needs a username and password (dispvm vpn import --auth)"
             [ "$(grep -c . "$a")" -ge 2 ] || fail no-auth "$a needs the username on line 1 and the password on line 2"
@@ -140,6 +149,7 @@ case "${1:-}" in
             printf '%s\n' "$first" > "$tmp"; cat >> "$tmp"
             stty echo 2>/dev/null || true; echo
             looks_like_ovpn "$tmp" || { rm -f "$tmp"; echo "That does not look like an OpenVPN client config. Nothing was saved."; exit 1; }
+            check "$tmp" >/dev/null 2>&1 || { echo "That config can't be used: $(check_why "$tmp"). Nothing was saved."; rm -f "$tmp"; exit 1; }
             read -rp "A short name for it (letters, digits, . _ -): " name
             valid_name "$name" || { rm -f "$tmp"; echo "Not a usable name. Nothing was saved."; exit 1; }
             mv "$tmp" "$DIR/$name.ovpn"; chmod 600 "$DIR/$name.ovpn"; echo "Saved as $DIR/$name.ovpn."
