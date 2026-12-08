@@ -1,7 +1,6 @@
 # Browser image for a disposable micro VM. Arch, so waypipe matches the host's version.
-# The first RUN line matches the prototype's on purpose, so a machine that built
-# that image reuses the cached layer instead of downloading 1.5 GB again.
-FROM docker.io/library/archlinux:latest
+# The base is pinned by digest; tools/refresh-base-images moves it.
+FROM docker.io/library/archlinux:latest@sha256:7ce4d7b3fadf988721f261c0905557907eaa30f6edc3ada279b0515cdfe567bc
 RUN pacman -Syu --noconfirm --needed firefox chromium waypipe socat mesa noto-fonts ttf-liberation noto-fonts-emoji \
     && pacman -Scc --noconfirm \
     && useradd -m -u 1000 -s /bin/bash web

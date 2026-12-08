@@ -1,0 +1,42 @@
+#!/bin/bash
+# For maintainers, not part of the plugin's commands. Looks up the current
+# multi-arch digest of every external base image named in image/*/Containerfile
+# and rewrites its FROM line as image:tag@sha256:<digest>, so a refresh is one
+# commit you can read. --dry-run only prints. Needs curl and jq; uses skopeo
+# instead when it is installed. Only Docker Hub images are looked up.
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+dry=false; [ "${1:-}" = --dry-run ] && dry=true
+
+digest() { # docker.io/repo:tag
+    local ref=$1 path repo tag tok
+    if command -v skopeo >/dev/null; then
+        skopeo inspect --raw "docker://$ref" | sha256sum | sed 's/^/sha256:/; s/ .*//'
+        return
+    fi
+    path="${ref#docker.io/}"; repo="${path%:*}"; tag="${path##*:}"
+    tok="$(curl -fsS "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull" | jq -r .token)"
+    curl -fsSI -H "Authorization: Bearer $tok" \
+        -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+        "https://registry-1.docker.io/v2/$repo/manifests/$tag" \
+        | tr -d '\r' | sed -n 's/^docker-content-digest: *//Ip'
+}
+
+declare -A seen=()
+for f in "$here"/image/*/Containerfile; do
+    while read -r ref; do
+        [ -n "${seen[$ref]:-}" ] && continue
+        d="$(digest "$ref")"
+        [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "refresh-base-images: no digest for $ref" >&2; exit 1; }
+        seen[$ref]=$d
+    done < <(sed -nE 's/^FROM[[:space:]]+(docker\.io\/[^@[:space:]]+:[^@[:space:]]+)(@sha256:[0-9a-f]{64})?([[:space:]].*)?$/\1/p' "$f")
+done
+for ref in "${!seen[@]}"; do echo "$ref@${seen[$ref]}"; done | sort
+$dry && exit 0
+for f in "$here"/image/*/Containerfile; do
+    for ref in "${!seen[@]}"; do
+        esc="$(printf '%s' "$ref" | sed 's/[.[\/*^$]/\\&/g')"
+        sed -i -E "s/^(FROM[[:space:]]+)$esc(@sha256:[0-9a-f]{64})?([[:space:]]|\$)/\\1$esc@${seen[$ref]}\\3/" "$f"
+    done
+done
+git -C "$here" diff --stat -- image/ || true

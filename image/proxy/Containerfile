@@ -1,6 +1,6 @@
 # Open web exit for the disposable VMs: the only way out of the dispvm-jail network.
 # socat in the same image relays the window channel (see bin/dispvm).
-FROM docker.io/library/alpine:3.22
+FROM docker.io/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 RUN apk add --no-cache squid socat
 COPY squid.conf /etc/squid/squid.conf
 COPY entry.sh /entry.sh

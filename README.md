@@ -363,6 +363,16 @@ No Docker and no Docker account. Everything runs on podman, rootless, as you.
 The images are built on your machine from `archlinux` and `alpine` base images
 that podman pulls anonymously from Docker Hub.
 
+Each `FROM` line names its base image by digest as well as tag
+(`archlinux:latest@sha256:...`), so two builds of the same commit start from
+the same base. I move them with `tools/refresh-base-images`, which looks up
+the current digests and rewrites the `FROM` lines, and commit the result on
+its own. That doesn't make builds reproducible: the Arch images still run
+`pacman -Syu` and install the newest packages on the day you build, and the
+proxy image does the same with `apk add`. Tor Browser is the exception, since
+its download has to match the signature from the Tor Browser Developers key
+pinned in `image/tor-browser/Containerfile`.
+
 ## Install
 
 ```bash
@@ -545,6 +555,7 @@ image/vpn/            VPN exit for WireGuard (wireproxy)
 image/openvpn/        VPN exit for OpenVPN (openvpn, tinyproxy, nftables)
 image/tor/            tor exit (tor)
 hypr/dispvm.lua       border colours
+tools/                for maintainers: refresh-base-images
 ```
 
 The first version of this was a set of scripts with a different layout. It is

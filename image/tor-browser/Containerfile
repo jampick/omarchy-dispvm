@@ -6,7 +6,7 @@
 #
 # Build with a fixed version:  --build-arg TOR_BROWSER_VERSION=16.0.3
 # Without one, the current release from torproject.org's downloads.json.
-FROM docker.io/library/archlinux:latest AS fetch
+FROM docker.io/library/archlinux:latest@sha256:7ce4d7b3fadf988721f261c0905557907eaa30f6edc3ada279b0515cdfe567bc AS fetch
 ARG TOR_BROWSER_VERSION=
 ARG TOR_BROWSER_KEY=EF6E286DDA85EA2A4BA7DE684E2C6E8793298290
 COPY fetch.sh /fetch.sh
