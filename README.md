@@ -457,6 +457,10 @@ These are options in the panel, under "Desktop", and all start off:
   out of the folder stay broken, and the copy stops at 64 MB or 256 files (the
   log at `$XDG_RUNTIME_DIR/dispvm.log` lists what was left out). It goes away
   with the window. `dispvm launch PATH` does the same from a terminal.
+  The copying is done by `bin/dispvm-copy-page`, which holds the page's folder
+  open and opens each file one path component at a time below it, refusing
+  any symlink, so a folder swapped for a link while the copy runs can't send it
+  somewhere else. The size cap counts the bytes it actually read.
 
 Omarchy has no way for a plugin to declare key bindings or window rules, so
 each option edits your own Hyprland config: Keys adds a block to

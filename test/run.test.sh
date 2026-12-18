@@ -683,7 +683,7 @@ eq 'copied: the page and what it loads, files 644 and folders 755' "$(tr '\n' ',
 eq 'not copied: the sibling secret, symlinks, ../ and the rest' "$(grep -c 'secret\|link' "$lt/page.files")" 0
 eq 'the copy sits in a folder only its owner can open' "$(cat "$lt/page.mode" 2>/dev/null)" 700
 eq 'and goes when the window closes' "$([ -e "$(cat "$lt/page.src")" ] && echo left || echo gone)" gone
-eq 'the log says what was skipped' "$(grep -c '^page: skipped' "$XDG_RUNTIME_DIR/dispvm.log")" 5
+eq 'the log says what was skipped' "$(grep -c '^page: skipped' "$XDG_RUNTIME_DIR/dispvm.log")" 6
 eq 'and nothing is notified' "$(cat "$lt/notify.log")" ''
 rm -f "$lt"/page.*
 lrun launch "file://$(printf %s "$pg/site dir/my page.html" | sed 's/ /%20/g')" </dev/null >/dev/null 2>&1
@@ -691,6 +691,22 @@ eq 'a file:// URL with %20 works the same' "$(cat "$lt/page.url" 2>/dev/null)/$(
 rm -f "$lt"/page.*
 lrun launch "file://localhost$pg/site%20dir/my%20page.html#frag" </dev/null >/dev/null 2>&1
 eq 'file://localhost, a fragment dropped' "$(cat "$lt/page.url" 2>/dev/null)" 'file:///page/my%20page.html'
+# The copier itself, given paths bin/dispvm already checked, as if a folder
+# were swapped for a symlink after the check: it opens every component below
+# the held folder without following links, so it refuses rather than reads.
+cp_helper="$here/bin/dispvm-copy-page"; hd="$tmp/helper"; mkdir -p "$hd/site/real" "$hd/out-of-reach"
+printf '<p>' > "$hd/site/p.html"; printf 'PNG' > "$hd/site/real/a.png"; printf 'SECRET' > "$hd/out-of-reach/a.png"
+ln -s "$hd/out-of-reach" "$hd/site/swapped"
+hout="$(printf 'p.html\0p.html\0swapped/a.png\0swapped/a.png\0../out-of-reach/a.png\0../out-of-reach/a.png\0real/a.png\0real/a.png\0' |
+    /usr/bin/python3 -I "$cp_helper" "$hd/site" "$hd/dest" 1000 10 '1000 bytes')"
+eq 'copier: a symlinked folder is refused' "$(grep -c '^page: skipped swapped/a.png (a symlink)$' <<< "$hout")" 1
+eq 'copier: .. is refused' "$(grep -c "^page: skipped ../out-of-reach/a.png (outside the page's folder)$" <<< "$hout")" 1
+eq 'copier: only the page and real/a.png reach the copy' "$(cd "$hd/dest" && find . -type f | LC_ALL=C sort | tr '\n' ,)" './p.html,./real/a.png,'
+eq 'copier: nothing from outside' "$(grep -rc SECRET "$hd/dest" | grep -vc ':0$')" 0
+# The cap counts the bytes read from the open file, not an earlier size.
+hout="$(printf 'p.html\0p.html\0real/a.png\0real/a.png\0' | /usr/bin/python3 -I "$cp_helper" "$hd/site" "$hd/dest2" 5 10 '5 bytes')"
+eq 'copier: over the cap by what was read' "$hout" $'page: skipped real/a.png (over 5 bytes)\npage: copied 1 file(s), 3 bytes\ncapped'
+
 # Over the cap: the page goes in, the big file does not, and that is said.
 rm -f "$lt"/page.*; mkdir -p "$pg/big"; head -c 2000 /dev/zero > "$pg/big/large.png"; printf 'x' > "$pg/big/small.png"
 printf '<img src="large.png"><img src="small.png">' > "$pg/big/index.htm"

@@ -1,0 +1,122 @@
+#!/usr/bin/python3 -I
+# Copies a local page and the files it loads into DEST, for bin/dispvm.
+#
+#   dispvm-copy-page FOLDER DEST MAX_BYTES MAX_FILES CAP_TEXT < entries
+#
+# entries is NUL-separated pairs "ref\0path\0": what the page wrote (for the
+# log) and the path relative to FOLDER, already normalised by bin/dispvm. The
+# first pair is the page itself.
+#
+# Every read happens through file descriptors: FOLDER is opened once and held,
+# and each path is opened one component at a time below it with O_NOFOLLOW, so
+# a folder or file swapped for a symlink after bin/dispvm checked it cannot lead
+# the copy anywhere else. The size cap is enforced on the bytes read from that
+# same open file, not on an earlier stat. Prints one log line per skipped file,
+# then "page: copied N file(s), T bytes", then "capped" if a cap stopped it.
+import os
+import stat
+import sys
+
+CHUNK = 1 << 16
+
+
+def open_beneath(root_fd, rel):
+    """An fd for the regular file at rel below root_fd, or a reason it is not one."""
+    parts = rel.split("/")
+    if not rel or any(p in ("", ".", "..") for p in parts):
+        return None, "outside the page's folder"
+    fd = os.dup(root_fd)
+    try:
+        for p in parts[:-1]:
+            try:
+                nxt = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except FileNotFoundError:
+                return None, "no such file"
+            except (NotADirectoryError, OSError):
+                return None, "a symlink"
+            os.close(fd)
+            fd = nxt
+        try:
+            f = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+        except FileNotFoundError:
+            return None, "no such file"
+        except PermissionError:
+            return None, "cannot be read"
+        except OSError:
+            # ELOOP: the last component is a symlink.
+            return None, "a symlink"
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(os.fstat(f).st_mode):
+        os.close(f)
+        return None, "not a file"
+    return f, ""
+
+
+def make_parents(dest, rel):
+    d = dest
+    for p in rel.split("/")[:-1]:
+        d = os.path.join(d, p)
+        try:
+            os.mkdir(d, 0o755)
+        except FileExistsError:
+            pass
+
+
+def main():
+    folder, dest, max_bytes, max_files, cap = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+    data = sys.stdin.buffer.read().split(b"\0")
+    pairs = [(data[i].decode("utf-8", "replace"), data[i + 1].decode("utf-8", "surrogateescape"))
+             for i in range(0, len(data) - 1, 2)]
+    root = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    os.makedirs(dest, 0o755, exist_ok=True)
+    total = files = 0
+    capped = False
+    for n, (ref, rel) in enumerate(pairs):
+        if n > 0 and files >= max_files:
+            print(f"page: skipped {ref} (more than {max_files} files)")
+            capped = True
+            continue
+        f, why = open_beneath(root, rel)
+        if f is None:
+            if n == 0:
+                print(f"page: the page itself cannot be copied ({why})", file=sys.stderr)
+                sys.exit(1)
+            print(f"page: skipped {ref} ({why})")
+            continue
+        out = os.path.join(dest, rel)
+        try:
+            room = max_bytes - total
+            buf = bytearray()
+            while len(buf) <= room:
+                chunk = os.read(f, min(CHUNK, room + 1 - len(buf)))
+                if not chunk:
+                    break
+                buf += chunk
+        finally:
+            os.close(f)
+        if len(buf) > room:
+            if n == 0:
+                print("page: the page itself is over the size cap", file=sys.stderr)
+                sys.exit(1)
+            print(f"page: skipped {ref} (over {cap})")
+            capped = True
+            continue
+        make_parents(dest, rel)
+        o = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+        try:
+            view = memoryview(buf)
+            while view:
+                view = view[os.write(o, view):]
+        finally:
+            os.close(o)
+        os.chmod(out, 0o644)
+        total += len(buf)
+        files += 1
+    print(f"page: copied {files} file(s), {total} bytes")
+    if capped:
+        print("capped")
+
+
+if __name__ == "__main__":
+    main()

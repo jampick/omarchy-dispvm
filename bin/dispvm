@@ -1276,42 +1276,39 @@ page_refs() { # file
 }
 
 # Copies the page and what it loads into dest. Logs what it skips and why;
-# notifies when a cap stopped it.
+# notifies when a cap stopped it. This part only decides which references
+# count; bin/dispvm-copy-page does every read, through a held handle on the
+# page's folder and with no symlink followed, so nothing swapped in after
+# these checks can make it read from elsewhere.
 copy_page() { # real-file dest
-    local file=$1 dest=$2 base name ref rel logical real size total files capped=""
+    local file=$1 dest=$2 base name ref rel logical out
+    local -A seen=()
     base="$(dirname -- "$file")"; name="$(basename -- "$file")"
-    install -d -m 755 -- "$dest"
-    cp -P -- "$file" "$dest/$name"; chmod 644 -- "$dest/$name"
-    total="$(stat -c %s -- "$file")"; files=1
-    while IFS= read -r ref; do
-        rel="${ref%%#*}"; rel="${rel%%\?*}"; rel="${rel//&amp;/&}"
-        # Not a relative link: web links, data:, javascript:, #anchors, /absolute.
-        [ -n "$rel" ] || continue
-        [[ "$rel" =~ ^[A-Za-z][A-Za-z0-9+.-]*: || "$rel" == /* ]] && continue
-        rel="$(pct_decode "$rel")" || { echo "page: skipped $ref (cannot decode)"; continue; }
-        logical="$(realpath -m -s -- "$base/$rel")"
-        case "$logical" in "$base"/*) ;; *) echo "page: skipped $ref (outside the page's folder)"; continue ;; esac
-        rel="${logical#"$base"/}"
-        [ "$logical" = "$file" ] || [ -e "$dest/$rel" ] && continue
-        page_type_ok "$rel" || { echo "page: skipped $ref (not a web file type)"; continue; }
-        [ -e "$logical" ] || [ -L "$logical" ] || { echo "page: skipped $ref (no such file)"; continue; }
-        # Any symlink on the way changes the real path; those are not followed.
-        real="$(realpath -e -- "$logical" 2>/dev/null)" || real=""
-        [ "$real" = "$logical" ] || { echo "page: skipped $ref (a symlink)"; continue; }
-        [ -f "$real" ] || { echo "page: skipped $ref (not a file)"; continue; }
-        [ -r "$real" ] || { echo "page: skipped $ref (cannot be read)"; continue; }
-        size="$(stat -c %s -- "$real")"
-        if [ "$files" -ge "$PAGE_MAX_FILES" ]; then echo "page: skipped $ref (more than $PAGE_MAX_FILES files)"; capped=1; continue; fi
-        if [ $((total + size)) -gt "$PAGE_MAX_BYTES" ]; then echo "page: skipped $ref (over $(page_cap))"; capped=1; continue; fi
-        install -d -m 755 -- "$dest/$(dirname -- "$rel")"
-        cp -P -- "$real" "$dest/$rel"
-        # Swapped for a link between the check and the copy: not copied.
-        if [ -L "$dest/$rel" ] || [ ! -f "$dest/$rel" ]; then rm -f -- "$dest/$rel"; echo "page: skipped $ref (changed while copying)"; continue; fi
-        chmod 644 -- "$dest/$rel"
-        total=$((total + size)); files=$((files + 1))
-    done < <(page_refs "$file")
-    echo "page: copied $files file(s), $total bytes"
-    if [ -n "$capped" ] && $L_NOTIFY; then
+    out="$(
+        {
+            printf '%s\0%s\0' "$name" "$name"
+            seen["$name"]=1
+            while IFS= read -r ref; do
+                rel="${ref%%#*}"; rel="${rel%%\?*}"; rel="${rel//&amp;/&}"
+                # Not a relative link: web links, data:, javascript:, #anchors, /absolute.
+                [ -n "$rel" ] || continue
+                [[ "$rel" =~ ^[A-Za-z][A-Za-z0-9+.-]*: || "$rel" == /* ]] && continue
+                rel="$(pct_decode "$rel")" || { echo "page: skipped $ref (cannot decode)" >&3; continue; }
+                logical="$(realpath -m -s -- "$base/$rel")"
+                case "$logical" in "$base"/*) ;; *) echo "page: skipped $ref (outside the page's folder)" >&3; continue ;; esac
+                rel="${logical#"$base"/}"
+                [ -z "${seen["$rel"]:-}" ] || continue
+                page_type_ok "$rel" || { echo "page: skipped $ref (not a web file type)" >&3; continue; }
+                seen["$rel"]=1
+                printf '%s\0%s\0' "$ref" "$rel"
+            done < <(page_refs "$file")
+        } 3>&1 >"$dest.list"
+    )"
+    [ -z "$out" ] || printf '%s\n' "$out"
+    out="$(/usr/bin/python3 -I "$HERE/bin/dispvm-copy-page" "$base" "$dest" "$PAGE_MAX_BYTES" "$PAGE_MAX_FILES" "$(page_cap)" < "$dest.list")" || { rm -f -- "$dest.list"; return 1; }
+    rm -f -- "$dest.list"
+    printf '%s\n' "$out" | grep -vx capped || true
+    if printf '%s\n' "$out" | grep -qx capped && $L_NOTIFY; then
         notify-send -a "Disposable VM" "Part of the page was left out" \
             "$name loads more than $PAGE_MAX_FILES files or $(page_cap); the rest was not copied into the VM. More in ${XDG_RUNTIME_DIR:-/tmp}/dispvm.log" 2>/dev/null || true
     fi
