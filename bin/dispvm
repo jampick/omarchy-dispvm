@@ -1487,7 +1487,8 @@ launch() {
         --network "$NET$ID:ip=$p.$A_VM" --env-host=false --shm-size 1g "${mount[@]}" \
         -e ENGINE="$engine" -e DISPLAY_BRIDGE="$p.$A_BRIDGE:7000" -e PROXY_HOSTPORT="$proxy" \
         -e THEME_COLOR="$(theme_color)" -e COLOR_SCHEME="$(theme_scheme)" \
-        "$img" /bin/bash /start.sh "${args[@]}" || {
+        "$img" /bin/bash /start.sh "${args[@]}" \
+        > >(grep --line-buffered -v -E 'ERROR:dbus/(bus|object_proxy)\.cc' || true) 2>&1 || {
         local vrc=$?
         [ -e "$DIR/shown" ] && exit "$vrc"
         die "the VM stopped before its window opened (podman exit $vrc)"

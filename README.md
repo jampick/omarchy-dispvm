@@ -277,6 +277,16 @@ password. You have to be signed in with `protonvpn signin` once.
   written to `~/.config`: the config is in the window's runtime directory.
 - Each open Proton window counts as one device on your Proton plan, on top
   of whatever else you have connected.
+- The next window's key and certificate are made ahead. Getting a certificate
+  from Proton takes 3 to 6 seconds, and it used to happen while the window
+  waited: that was most of a VPN launch. Now `dispvm warm` makes one spare,
+  after each VPN launch and from the bar widget (when the shell starts, when
+  the panel opens and once an hour). The next launch takes it, and a VPN window
+  opened in about 3 seconds here instead of about 11. A spare is used once,
+  only for the location choice and NetShield level it was made for, and not
+  once it is 6 hours old (`DISPVM_SPARE_MAX_AGE`, in seconds). It sits in the
+  runtime directory like every other tunnel config. With the VPN switched on,
+  that is a certificate request every few hours even if you open no window.
 - NetShield is a feature of the certificate, so it is passed to
   `fetch_certificate` as `Features(netshield=N)`: 0 off, 1 malware, 2 malware,
   ads and trackers (the default here). A change applies to the next window.
@@ -516,7 +526,7 @@ click refreshes.
 
 ```
 dispvm launch [--vpn|--no-vpn] [-e chromium|firefox|tor] [URL|FILE]
-dispvm list | stop ID|all | status | doctor | theme | gc
+dispvm list | stop ID|all | status | doctor | theme | gc | warm
 dispvm setup | build
 dispvm settings | set engine|vpn|provider|ramMib|cpus VALUE
 dispvm vpn providers [--fresh] | status | locations | pick
@@ -530,7 +540,8 @@ dispvm default-browser on|off|status [--json]
 
 `dispvm vpn pick` prints where the next launch would go. Settings live in
 `~/.config/dispvm/settings.json`. Started without a terminal, the launcher logs
-to `$XDG_RUNTIME_DIR/dispvm.log`, one line per stage, and shows a notification
+to `$XDG_RUNTIME_DIR/dispvm.log`, one line per stage with the time since the
+launch began, and shows a notification
 with the reason if it fails. `dispvm status` has the launches still starting
 under `starting`, with their stage.
 

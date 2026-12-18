@@ -518,6 +518,7 @@ case "\$1 \$2" in
           src="\${a%:/page:ro}"; echo "\$src" > "$lt/page.src"; stat -c %a "\$(dirname "\$src")" > "$lt/page.mode"
           (cd "\$src" && find . -mindepth 1 -printf '%m %y %P\\n' | LC_ALL=C sort) > "$lt/page.files"
           printf '%s\\n' "\${@: -1}" > "$lt/page.url" ;; esac; done
+      [ -f "$lt/vm-noise" ] && { echo "[1:2:3/4:ERROR:dbus/bus.cc:405] Failed to connect to the bus"; echo "[1:2:3/4:ERROR:dbus/object_proxy.cc:572] Failed to call method" >&2; echo "kept: a real error"; }
       touch "$lt/vm"; sleep "\$(cat "$lt/vm-secs" 2>/dev/null || echo 4)"; rm -f "$lt/vm" ;;
   *) exit 0 ;;
 esac
@@ -645,6 +646,13 @@ eq 'a spare past its age is not used' "$(grep -c 'spare tunnel, made ahead' "$XD
 wait_spare
 eq 'and nothing is left half taken' "$(ls -A "$XDG_RUNTIME_DIR/dispvm" | grep -c '^\.spare')" 0
 lrun set vpn false; lrun set provider slow; rm -f "$lt/vm-secs"
+# Chromium's complaints about the missing D-Bus are left out of the log;
+# anything else the VM prints stays.
+touch "$lt/vm-noise"; echo 1 > "$lt/vm-secs"
+lrun launch </dev/null >/dev/null 2>&1
+eq 'D-Bus noise is left out of the log' "$(grep -c 'ERROR:dbus/' "$XDG_RUNTIME_DIR/dispvm.log")" 0
+eq 'other VM output stays' "$(grep -c '^kept: a real error' "$XDG_RUNTIME_DIR/dispvm.log")" 1
+rm -f "$lt/vm-noise" "$lt/vm-secs"
 
 # --- a local file opens as a copy ---
 # The page, what it loads from its own folder, and nothing else: no sibling
