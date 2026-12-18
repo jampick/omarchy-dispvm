@@ -18,6 +18,9 @@
 #                       the file picker (or a prompt without a display)
 #   dispvm vpn providers|status|locations|pick|option KEY VALUE|import [ARGS]
 #   dispvm vpn select --random | GROUP --random | GROUP | GROUP ITEM
+#   dispvm warm         get the next VPN window's tunnel ready now (a provider
+#                       with a tunnel per window, like Proton), so the launch
+#                       does not wait on the provider; does nothing otherwise
 #   dispvm keys on|off|status [--json]
 #                       Super+Shift+Enter for a disposable browser and
 #                       Super+Ctrl+Shift+Enter for the panel, as a marked
@@ -868,6 +871,65 @@ vpn_config() { # provider dir group item
     jq -r '(.label // "") | .[0:128]' <<< "$out" 2>/dev/null || true
 }
 
+# --- the spare tunnel ---------------------------------------------------------
+# A provider with a tunnel per window (Proton) makes a new key and asks for a
+# certificate at every select, which takes seconds and used to happen while
+# the window waited. One spare is made ahead instead, by `dispvm warm` (after
+# each VPN launch, and from the bar widget now and then), and the next launch
+# takes it. It is used once and only for the provider, location choice and
+# options it was made for; one older than SPARE_MAX_AGE is not used. It sits in
+# the run directory, which is in memory, like every other tunnel config.
+SPARE_MAX_AGE="${DISPVM_SPARE_MAX_AGE:-21600}"
+SPARE="$RUN_DIR/spare"
+
+# What a spare has to match: the provider, its saved location choice and its options.
+spare_key() { # provider
+    { printf '%s\n' "$1"; location_setting "$1"; settings_json | jq -c --arg p "$1" '.providerOptions[$p] // {}'; } | md5sum | cut -c1-16
+}
+spare_fresh() { # dir provider [max-age]
+    local made; made="$(cat "$1/made" 2>/dev/null)" && [[ "$made" =~ ^[0-9]+$ ]] || return 1
+    [ "$(cat "$1/key" 2>/dev/null)" = "$(spare_key "$2")" ] && [ $(( $(date +%s) - made )) -lt "${3:-$SPARE_MAX_AGE}" ]
+}
+
+# Take the spare for this launch, if there is one that fits: its files go to
+# DEST and SP_G, SP_PLACE, SP_I and SP_LABEL say where it goes. Two launches
+# at once cannot both get it: taking it is one rename.
+spare_take() { # provider dest-dir
+    local c="$RUN_DIR/.spare-taken-$ID"
+    [ -d "$SPARE" ] && mv -T "$SPARE" "$c" 2>/dev/null || return 1
+    if spare_fresh "$c" "$1" && IFS=$'\t' read -r SP_G SP_PLACE SP_I < "$c/where" && [ -n "$SP_G" ]; then
+        SP_LABEL="$(cat "$c/label" 2>/dev/null || true)"
+        mkdir -m 700 "$2" && mv "$c/files/"* "$2/" && { rm -rf "$c"; return 0; }
+    fi
+    rm -rf "$c"; return 1
+}
+
+# Make the spare, unless one that fits and is less than half its age limit
+# old is already there. One maker at a time; a second one leaves at once.
+warm() {
+    [ "$(setting vpn)" = true ] || return 0
+    local prov; prov="$(current_provider)"; [ -n "$prov" ] || return 0
+    [ "$(provider_field "$prov" tunnel)" = per-window ] || return 0
+    mkdir -p "$RUN_DIR"; chmod 700 "$RUN_DIR"
+    exec 8>"$RUN_DIR/spare.lock"; flock -n 8 || return 0
+    spare_fresh "$SPARE" "$prov" $((SPARE_MAX_AGE / 2)) && return 0
+    local key g place i t out
+    key="$(spare_key "$prov")"
+    IFS=$'\t' read -r g place i < <(resolve_location "$prov") && [ -n "$g" ] || return 1
+    t="$(mktemp -d "$RUN_DIR/.spare-new.XXXXXX")"; mkdir -m 700 "$t/files"
+    if ! out="$(DISPVM_EXIT_DIR="$t/files" provider "$prov" select "$g" "$i")"; then
+        rm -rf "$t"; echo "warm: $prov did not give a tunnel for $place" >&2; return 1
+    fi
+    chmod 600 "$t/files"/* 2>/dev/null || true
+    jq -r '(.label // "") | .[0:128]' <<< "$out" > "$t/label" 2>/dev/null || true
+    printf '%s\t%s\t%s\n' "$g" "$place" "$i" > "$t/where"
+    echo "$key" > "$t/key"; date +%s > "$t/made"
+    rm -rf "$SPARE"; mv -T "$t" "$SPARE"
+    echo "warm: spare tunnel ready for $place"
+}
+# In the background, detached, so the caller never waits on it.
+warm_later() { setsid "$HERE/bin/dispvm" warm >>"${XDG_RUNTIME_DIR:-/tmp}/dispvm.log" 2>&1 < /dev/null 9>&- & }
+
 # A tunnel for one window. Providers that make a fresh key at every select
 # (Proton) get a tunnel per window. A config file has one key, and one key can
 # carry one tunnel, so windows on the same file share that file's exit; it
@@ -876,8 +938,13 @@ vpn_exit_up() { # provider kind group item net ip vm-dir
     local prov=$1 kind=$2 g=$3 i=$4 net=$5 ip=$6 vmdir=$7
     if [ "$(provider_field "$prov" tunnel)" = per-window ]; then
         EXIT_NAME="dispvm-exit-vpn-$ID"
-        mkdir -m 700 "$vmdir/exit"
-        EXIT_LABEL="$(vpn_config "$prov" "$vmdir/exit" "$g" "$i")"
+        if [ -f "$vmdir/spare-label" ]; then
+            # The launch took the spare: its config is already in place.
+            EXIT_LABEL="$(cat "$vmdir/spare-label")"
+        else
+            mkdir -m 700 "$vmdir/exit"
+            EXIT_LABEL="$(vpn_config "$prov" "$vmdir/exit" "$g" "$i")"
+        fi
         vpn_exit_run "$EXIT_NAME" "$kind" "$vmdir/exit" "$net" "$ip"
         return
     fi
@@ -1093,13 +1160,20 @@ label_value() { printf '%s' "$1" | tr -d '\000-\037' | cut -c1-128; }
 # The state goes when the window maps (the launcher leaves a "shown" file), or
 # with the run directory when the launch fails or is stopped.
 
+# Time since the launch began, "+1.23s", for the log.
+since_launch() {
+    [ -n "${L_T0:-}" ] || return 0
+    local now=${EPOCHREALTIME//[.,]/} t0=${L_T0//[.,]/}; local d=$(( 10#$now - 10#$t0 ))
+    printf '+%d.%02ds' $((d / 1000000)) $((d % 1000000 / 10000))
+}
+
 stage() { # stage [percent]
     [ -n "${DIR:-}" ] && [ -d "$DIR" ] && [ ! -e "$DIR/shown" ] || return 0
     jq -cn --arg id "$ID" --arg stage "$1" --argjson pct "${2:-null}" --arg engine "$L_ENGINE" --arg net "$L_NET" \
         --arg num "$L_NUM" --arg provider "$L_PROV" --arg providerName "$L_PROVNAME" --arg place "$L_PLACE" --argjson since "$L_SINCE" \
         '{id: $id, stage: $stage, percent: $pct, engine: $engine, net: $net, num: $num, provider: $provider,
           providerName: $providerName, place: $place, since: $since}' > "$DIR/state.tmp" && mv "$DIR/state.tmp" "$DIR/state"
-    echo "stage: $1${2:+ $2%}"
+    echo "stage: $1${2:+ $2%} $(since_launch)"
     ping_shell
 }
 
@@ -1129,18 +1203,18 @@ window_mapped() { # title-prefix
 # in the VM opens its display, then the window maps.
 watch_window() { # title-prefix
     local n
-    for ((n = 0; n < 1200; n++)); do
+    for ((n = 0; n < 4000; n++)); do
         [ -d "$DIR" ] || return 0
         # grep -c reads to the end: grep -q would stop at the match and, with
         # pipefail, the SIGPIPE podman gets would count as no match.
         [ "$(podman logs "dispvm-bridge-$ID" 2>&1 | grep -c 'accepting connection' || true)" -gt 0 ] && break
-        sleep 0.5
+        sleep 0.15
     done
     stage window
     for ((n = 0; n < 60; n++)); do window_mapped "$1" && break; sleep 0.25; done
     [ -d "$DIR" ] || return 0
     touch "$DIR/shown"; rm -f "$DIR/state"
-    echo "window shown"
+    echo "window shown $(since_launch)"
     ping_shell
 }
 
@@ -1250,6 +1324,7 @@ early_fail() { # rc
 }
 
 launch() {
+    L_T0=$EPOCHREALTIME
     local engine vpn=false url="" page=""
     # Started from a key or the panel, nobody sees stderr: a failure becomes a
     # notification, with the reason die() kept.
@@ -1340,8 +1415,14 @@ launch() {
         prov="$(current_provider)"; [ -n "$prov" ] || die "no VPN provider is installed"
         kind="$(provider_field "$prov" exit)"
         [[ "$kind" =~ ^(wireguard|openvpn)$ ]] || die "$prov does not say which exit it needs"
-        IFS=$'\t' read -r g place i < <(resolve_location "$prov") || die "no VPN location could be picked"
-        echo "location: $prov ${g}${i:+ / $i}"
+        if [ "$(provider_field "$prov" tunnel)" = per-window ] && spare_take "$prov" "$DIR/exit"; then
+            g=$SP_G place=$SP_PLACE i=$SP_I
+            printf '%s\n' "$SP_LABEL" > "$DIR/spare-label"
+            echo "location: $prov ${g}${i:+ / $i} (spare tunnel, made ahead)"
+        else
+            IFS=$'\t' read -r g place i < <(resolve_location "$prov") || die "no VPN location could be picked"
+            echo "location: $prov ${g}${i:+ / $i}"
+        fi
         L_PROV=$prov L_PROVNAME="$(provider_field "$prov" name)" L_PLACE=$place
     fi
     [ "$engine" = tor ] && { podman image exists "$TB_IMAGE" && podman image exists "$TOR_IMAGE" || die "the Tor images are not built (dispvm build)"; }
@@ -1368,6 +1449,8 @@ launch() {
                 tor_exit_up "$NET$ID" "$p" "$NET$ID-up" "$up.$A_TOR" "$up.$A_EXIT:3128" ;;
         esac
     ) 9>"$RUN_DIR/net.lock"
+    # The next VPN window's tunnel, made while this one starts.
+    case "$net" in vpn|tor-vpn) warm_later ;; esac
     p="$(net_prefix "$NET$ID")"
     EXIT_NAME="$(cat "$DIR/exitname" 2>/dev/null || true)"
     loc="$(cat "$DIR/label" 2>/dev/null || true)"
@@ -1420,19 +1503,21 @@ case "${1:-}" in
     setup) setup ;;
     build) build ;;
     settings) settings_json ;;
-    set) set_setting "${2:?dispvm set KEY VALUE}" "${3:?dispvm set KEY VALUE}" ;;
+    set) set_setting "${2:?dispvm set KEY VALUE}" "${3:?dispvm set KEY VALUE}"
+         case "$2" in vpn|provider) warm_later ;; esac ;;
     theme) jq -cn --arg c "$(theme_color)" --arg s "$(theme_scheme)" '{color: $c, scheme: $s}' ;;
     gc) mkdir -p "$RUN_DIR"; ( flock 9; gc ) 9>"$RUN_DIR/net.lock" ;;
+    warm) warm ;;
     vpn)
         case "${2:-status}" in
             providers) providers_json "${3:-}" ;;
             status) provider "$(current_provider)" status ;;
             locations) provider "$(current_provider)" locations ;;
-            select) shift 2; vpn_select "$@" ;;
+            select) shift 2; vpn_select "$@"; warm_later ;;
             # Where the next launch would go, for a look before launching.
             pick) prov="$(current_provider)"; IFS=$'\t' read -r g n i < <(resolve_location "$prov") || exit 1
                   jq -cn --arg p "$prov" --arg g "$g" --arg i "$i" --arg n "$n" '{provider: $p, group: $g, item: $i, name: $n}' ;;
-            option) vpn_option "${3:?dispvm vpn option KEY VALUE}" "${4:?dispvm vpn option KEY VALUE}" ;;
+            option) vpn_option "${3:?dispvm vpn option KEY VALUE}" "${4:?dispvm vpn option KEY VALUE}"; warm_later ;;
             add) shift 2; vpn_add "$@" ;;
             import)
                 # Interactive, in a terminal: the provider asks for what it needs.

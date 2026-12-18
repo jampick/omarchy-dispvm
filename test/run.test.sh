@@ -593,6 +593,59 @@ eq 'saying so' "$(grep -c 'The VM stopped before its window opened' "$lt/notify.
 rm -f "$lt/vm-fails"
 eq 'the log says what happened at each stage' "$(grep -c '^stage: ' "$XDG_RUNTIME_DIR/dispvm.log" | awk '$1 > 10 { print "yes" }')" yes
 
+# --- a spare tunnel, made ahead, so a VPN launch skips the provider ---
+# A provider with a tunnel per window (like Proton) gets one config made ahead
+# by `dispvm warm`; the next launch takes it and makes the next one.
+mkdir -p "$lc/dispvm/providers/perwin"
+cat > "$lc/dispvm/providers/perwin/provider" <<EOF2
+#!/bin/sh
+case "\$1" in
+  describe) echo '{"contract":1,"name":"Per Window VPN","order":2,"exit":"wireguard","tunnel":"per-window"}' ;;
+  status) echo '{"ok":true,"ready":true}' ;;
+  locations) echo '{"ok":true,"groups":[{"id":"CH","name":"Switzerland","items":[{"id":"zrh","name":"Zurich"}]},{"id":"SE","name":"Sweden","items":[{"id":"sto","name":"Stockholm"}]}]}' ;;
+  select) echo "\$2 \$3" >> "$lt/perwin.selects"
+          printf '[Interface]\nPrivateKey = k%s\n[Peer]\nEndpoint = 192.0.2.1:51820\n' "\$(date +%N)" > "\$DISPVM_EXIT_DIR/wg.conf"; echo '{"ok":true,"label":"Zurich #7"}' ;;
+  *) echo '{"ok":true,"changed":false}' ;;
+esac
+EOF2
+chmod +x "$lc/dispvm/providers/perwin/provider"
+sp="$XDG_RUNTIME_DIR/dispvm/spare"; selects() { cat "$lt/perwin.selects" 2>/dev/null | grep -c . || true; }
+wait_spare() { for _ in $(seq 100); do [ -f "$sp/made" ] && ! flock -n "$XDG_RUNTIME_DIR/dispvm/spare.lock" true 2>/dev/null || { [ -f "$sp/made" ] && break; }; sleep 0.05; done; flock "$XDG_RUNTIME_DIR/dispvm/spare.lock" true; }
+lrun set engine chromium; lrun set vpn false; lrun set provider perwin
+rm -rf "$sp"; : > "$lt/perwin.selects"
+lrun warm
+eq 'warm does nothing with the VPN off' "$(selects)/$([ -d "$sp" ] && echo spare || echo none)" '0/none'
+lrun set vpn true; lrun vpn select CH zrh >/dev/null; wait_spare
+eq 'turning the VPN on or picking a place makes a spare' "$([ -f "$sp/files/wg.conf" ] && echo yes)" yes
+eq 'its files are private' "$(stat -c %a "$sp/files/wg.conf")" 600
+n=$(selects)
+lrun warm
+eq 'a fresh spare is not made again' "$(selects)" "$n"
+echo 1 > "$lt/vm-secs"; : > "$lt/podman.log"
+lrun launch </dev/null >/dev/null 2>&1; rc=$?
+eq 'a launch with the spare works' "$rc" 0
+eq 'and says it used the spare' "$(grep -c 'spare tunnel, made ahead' "$XDG_RUNTIME_DIR/dispvm.log")" 1
+eq 'its exit gets the spare config' "$(grep -c 'run -d --name dispvm-exit-vpn-.*/exit/wg.conf:/opt/wireproxy/wg.conf:ro' "$lt/podman.log")" 1
+wait_spare
+eq 'and the next spare is made (two selects in all, none while launching)' "$(( $(selects) - n ))" 1
+eq 'the log times every stage' "$(grep '^stage: ' "$XDG_RUNTIME_DIR/dispvm.log" | tail -4 | grep -cE ' \+[0-9]+\.[0-9]{2}s$')" 4
+eq 'and the window' "$(grep -cE '^window shown \+[0-9]+\.[0-9]{2}s$' "$XDG_RUNTIME_DIR/dispvm.log")" "$(grep -c '^window shown' "$XDG_RUNTIME_DIR/dispvm.log")"
+# A spare made for another place is not used: the saved choice changed
+# without the launcher hearing of it (settings edited by hand).
+jq '.locations.perwin = {mode: "item", group: "SE", item: "sto", itemName: "Stockholm", groupName: "Sweden"}' "$lc/dispvm/settings.json" > "$tmp/s.json" && mv "$tmp/s.json" "$lc/dispvm/settings.json"
+n=$(selects)
+lrun launch </dev/null >/dev/null 2>&1
+eq 'a spare for another place is not used' "$(grep -c 'spare tunnel, made ahead' "$XDG_RUNTIME_DIR/dispvm.log")" 1
+eq 'the launch asks the provider itself, for the new place' "$(sed -n "$((n + 1))p" "$lt/perwin.selects")" 'SE sto'
+wait_spare
+# Too old: not used, and thrown away.
+echo $(( $(date +%s) - 30000 )) > "$sp/made"
+lrun launch </dev/null >/dev/null 2>&1
+eq 'a spare past its age is not used' "$(grep -c 'spare tunnel, made ahead' "$XDG_RUNTIME_DIR/dispvm.log")" 1
+wait_spare
+eq 'and nothing is left half taken' "$(ls -A "$XDG_RUNTIME_DIR/dispvm" | grep -c '^\.spare')" 0
+lrun set vpn false; lrun set provider slow; rm -f "$lt/vm-secs"
+
 # --- a local file opens as a copy ---
 # The page, what it loads from its own folder, and nothing else: no sibling
 # files, no symlinks, nothing reached by ../, and a cap on the size.

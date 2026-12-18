@@ -192,9 +192,21 @@ Item {
     }
   }
 
-  Component.onCompleted: refresh()
+  // Keep the next VPN window's tunnel ready (bin/dispvm warm), so a launch
+  // does not wait on the VPN provider. warm does nothing when the VPN is off,
+  // the provider shares one tunnel, or a fresh one is already there.
+  function warm() { Quickshell.execDetached([root.dispvm, "warm"]) }
 
-  onPanelOpenChanged: if (panelOpen) refresh()
+  Component.onCompleted: { refresh(); warm() }
+
+  onPanelOpenChanged: if (panelOpen) { refresh(); warm() }
+
+  Timer {
+    interval: 3600000
+    running: true
+    repeat: true
+    onTriggered: root.warm()
+  }
 
   Timer {
     // The launcher pings when the VM is up, which takes a few seconds; this
